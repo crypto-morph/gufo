@@ -210,6 +210,10 @@ std::shared_ptr<Model> Model::Load(
   // The token-shape table decodes the vocabulary once: at load, not inside
   // the first request's prompt lookup.
   (void)m->TokenShape(0);
+  if (const auto think_end = m->tokenizer_->FindSpecialToken("</think>");
+      think_end.has_value()) {
+    m->think_end_token_ = *think_end;
+  }
   if (c.ple_layer >= 0) {
     m->ngram_ = m->source_->Ngram(*m->weights_, error_msg);
     if (!m->ngram_) {
@@ -268,7 +272,7 @@ std::shared_ptr<Model> Model::Load(
     const auto& head = m->device_->output();
     if (embd.type != core::GgmlType::kQ8_0 ||
         head.type != core::GgmlType::kQ8_0 || head.format_state != nullptr ||
-        embd.cols != 2560 || head.cols != 2560) {
+        embd.cols != c.hidden_size || head.cols != c.hidden_size) {
       AssignError(error_msg,
                   "DFlash2 needs the Q8_0 token embedding and output head");
       return nullptr;
@@ -277,6 +281,8 @@ std::shared_ptr<Model> Model::Load(
         options.dflash_model_path,
         {.token_embd = embd.data,
          .output = head.data,
+         .width = static_cast<int>(c.hidden_size),
+         .layers = static_cast<int>(c.num_layers),
          .vocab = static_cast<int>(c.vocab_size),
          .prefix = m->d2_subset_ ? static_cast<int>(m->draft_prefix_) : 0},
         error_msg);
@@ -295,8 +301,11 @@ std::shared_ptr<Model> Model::Load(
   exec.max_speculative = exec.max_logit_rows;
   exec.max_context = options.max_context;
   exec.stages = m->stages_.get();
-  if (m->dflash_)
-    exec.dflash2_layers = Dflash2::TargetLayers();
+  if (m->dflash_) {
+    exec.dflash2_layers = m->dflash_->TargetLayers();
+    exec.dflash2_mixed = m->dflash_->feature() == Dflash2::Feature::kMixedRead;
+  }
+  exec.bf16_prefill_residual = options.traits->bf16_prefill_residual();
   exec.ops = options.ops;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -535,7 +544,7 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
                                      : 0) +
          vision +
          (mode == core::SessionMode::kSpeculative && dflash_
-              ? Dflash2::StateBytes()
+              ? dflash_->StateBytes()
               : 0);
 }
 
@@ -666,6 +675,10 @@ Dflash2Calibration& Session::D2Calibration() noexcept {
   return session_->lora_ ? d2_cal_adapted_ : d2_cal_;
 }
 
+Dflash2Rate& Session::D2Rate() noexcept {
+  return session_->lora_ ? d2_rate_adapted_ : d2_rate_;
+}
+
 void Session::ResetDraftPolicy() {
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
@@ -673,12 +686,13 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
+  ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
   copy_trust_ = 1.0F;
   // Sampled widths learn within the request only: a seeded request replays
   // the same widths, and so the same text, whatever ran before it.
-  d2_cal_sampled_ = Dflash2Calibration{true};
+  ResetSampledDraftPolicy();
 }
 
 std::uint32_t Session::Position() const noexcept {
@@ -700,6 +714,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
+  ResetThinkCloseCache();
   hidden_base_ = 0;
   draft_length_.Reset();
   d2_.first = d2_.valid = d2_.pending = 0;
@@ -939,6 +954,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
+  ResetThinkCloseCache();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
   // (session snapshots carry no drafter context: it restarts at the end)
@@ -1311,10 +1327,11 @@ bool Session::SyncImpl(
     return false;
   }
   lookup_.BeginRequest();
+  ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
   copy_trust_ = 1.0F;
-  d2_cal_sampled_ = Dflash2Calibration{true};
+  ResetSampledDraftPolicy();
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -1382,6 +1399,15 @@ struct Session::PendingDecode {
   bool planned_greedy{false};
   /// Trailing chain tokens copied by prompt lookup (after the MTP drafts).
   std::uint32_t lookup{0};
+  /// Trailing chain tokens drafted from deterministic grammar prefixes.
+  std::uint32_t grammar_draft{0};
+  /// Grammar draft row budget (identical in isolated and batched execution).
+  std::size_t grammar_cap{0};
+  /// Calibrated estimate that every DFlash2 draft survives, when grammar
+  /// tokens follow them, and whether the last draft was the drafter's own
+  /// choice rather than a grammar literal.
+  float d2_chain{1.0F};
+  bool d2_free_last{false};
   /// Committed index the copied tokens were taken from.
   std::size_t lookup_start{0};
   /// Identical copy budget in isolated and batched execution; zero on the
@@ -1415,6 +1441,37 @@ void Session::AppendDraft(PendingDecode& pending) {
     pending.draft_sampler->Accept(pending.proposals.back().token);
   }
   pending.chain.push_back(pending.draft);
+}
+
+std::size_t Session::SampledLookupSourceEnd() {
+  const std::uint32_t request_start = lookup_.Save().request_start;
+  if (request_start == speculative::PromptLookup<>::kNoState ||
+      request_start > tokens_.size()) {
+    return tokens_.size();
+  }
+  const std::int32_t think_end = model_->ThinkEndToken();
+  if (think_end < 0) {
+    return request_start;
+  }
+  if (think_scan_request_start_ != request_start ||
+      think_scan_pos_ > tokens_.size()) {
+    think_scan_request_start_ = request_start;
+    think_scan_pos_ = request_start;
+    think_close_pos_ = std::numeric_limits<std::size_t>::max();
+  }
+  if (think_close_pos_ == std::numeric_limits<std::size_t>::max()) {
+    for (; think_scan_pos_ < tokens_.size(); ++think_scan_pos_) {
+      if (tokens_[think_scan_pos_] == think_end) {
+        think_close_pos_ = think_scan_pos_;
+        break;
+      }
+    }
+  }
+  if (think_close_pos_ != std::numeric_limits<std::size_t>::max() &&
+      think_close_pos_ > request_start) {
+    return think_close_pos_;
+  }
+  return request_start;
 }
 
 bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
@@ -1491,6 +1548,120 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   return count != 0;
 }
 
+std::size_t Session::D2GrammarRows(PendingDecode& pending,
+                                   const sampling::SamplerState& sampler,
+                                   std::size_t available) const {
+  // Grammar tokens survive only with every DFlash2 draft before them, and
+  // each adds a verification row: verify them as the width policy would a
+  // draft of that survival, learned from the cycles that verified grammar
+  // tokens. A last draft of the drafter's own choice (ending a string or
+  // picking a value) succeeds by request: code strings rarely end where
+  // guessed, enum values usually do. Its estimate follows recent outcomes.
+  {
+    auto walk = sampler;
+    for (std::uint32_t j = 0; j < pending.d2_drafts; ++j)
+      walk.Accept(static_cast<sampling::TokenId>(pending.chain[j]));
+    const auto forced = walk.DraftGrammarTokens(1);
+    pending.d2_free_last =
+        forced.empty() || static_cast<std::int32_t>(forced.front()) !=
+                              pending.chain[pending.d2_drafts];
+  }
+  const auto& cal = pending.sampled ? d2_cal_sampled_ : D2Calibration();
+  double estimate = 1, expect = 1;
+  for (std::uint32_t j = 0; j < pending.d2_drafts; ++j) {
+    estimate *= cal.Estimate(pending.d2_top[j]);
+    expect += estimate;
+  }
+  pending.d2_chain = static_cast<float>(estimate);
+  double survive = (pending.sampled ? d2_chain_cal_sampled_ : d2_chain_cal_)
+                       .Estimate(pending.d2_chain);
+  if (pending.d2_free_last)
+    survive *= (pending.sampled ? d2_free_sampled_ : d2_free_).Ratio();
+  const int rows = static_cast<int>(pending.chain.size());
+  const auto context = static_cast<std::uint32_t>(pending.base);
+  const double verify = d2_costs_.Verify(rows, context);
+  std::size_t best = 0;
+  if (d2_costs_.long_run_rate()) {
+    const double rate = (pending.sampled ? d2_rate_sampled_ : D2Rate()).rate();
+    double best_gain = 0;
+    for (std::size_t k = 1; k <= available; ++k) {
+      const double gain =
+          static_cast<double>(k) * survive -
+          rate *
+              (d2_costs_.Verify(rows + static_cast<int>(k), context) - verify);
+      if (gain > best_gain) {
+        best_gain = gain;
+        best = k;
+      }
+    }
+  } else {
+    const double draft = d2_costs_.Draft(1);
+    double best_rate = expect / (draft + verify);
+    for (std::size_t k = 1; k <= available; ++k) {
+      const double rate =
+          (expect + static_cast<double>(k) * survive) /
+          (draft + d2_costs_.Verify(rows + static_cast<int>(k), context));
+      if (rate > best_rate) {
+        best_rate = rate;
+        best = k;
+      }
+    }
+  }
+  return best;
+}
+
+bool Session::AppendGrammarDraft(PendingDecode& pending,
+                                 const sampling::SamplerState& sampler,
+                                 bool stop_at_eos, std::size_t minimum) {
+  if (!sampler.HasConstraint() || pending.chain.empty() ||
+      pending.chain.size() >= pending.grammar_cap) {
+    return false;
+  }
+  if (stop_at_eos && model_->IsStopToken(pending.chain.back()))
+    return false;
+  const std::size_t room = pending.grammar_cap - pending.chain.size();
+  if (room < minimum)
+    return false;
+  auto tentative = sampler;
+  for (const auto token : pending.chain) {
+    if (token < 0 ||
+        !tentative.AllowsToken(static_cast<sampling::TokenId>(token))) {
+      return false;
+    }
+    tentative.Accept(static_cast<sampling::TokenId>(token));
+  }
+  auto drafted = tentative.DraftGrammarTokens(room);
+  if (pending.d2 && pending.d2_drafts != 0 && !drafted.empty())
+    drafted.resize(D2GrammarRows(pending, sampler, drafted.size()));
+  if (drafted.size() < minimum)
+    return false;
+  std::uint32_t count = 0;
+  for (const auto token : drafted) {
+    if (token >= model_->VocabSize())
+      break;
+    pending.chain.push_back(static_cast<std::int32_t>(token));
+    if (pending.sampled) {
+      MtpProposal proposal;
+      proposal.ids[0] = token;
+      proposal.probabilities[0] = 1.0F;
+      proposal.size = 1;
+      proposal.token = token;
+      proposal.probability = 1.0F;
+      pending.proposals.push_back(proposal);
+      pending.draft_sampler->Accept(token);
+    }
+    ++count;
+    if (stop_at_eos && model_->IsStopToken(static_cast<std::int32_t>(token)))
+      break;
+  }
+  if (count == 0)
+    return false;
+  pending.grammar_draft += count;
+  pending.width = pending.chain.size();
+  pending.speculative = pending.chain.size() > 1;
+  return true;
+}
+
 void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
                        std::uint32_t offset) {
   if (!D2Enabled() || keep == 0)
@@ -1519,7 +1690,7 @@ void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
   model_->dflash_->Inject(
       exec.stream(), d2_,
       f.data + static_cast<std::size_t>(range->row + (lo - range->first)) *
-                   Dflash2::kFeatureValues,
+                   model_->dflash_->FeatureValues(),
       pos0 + (lo - offset), static_cast<int>(end - lo));
 }
 
@@ -1549,24 +1720,25 @@ void Session::D2CheckpointWindow(rocm::PrefillCheckpoint& checkpoint,
     ring_lo = std::max(
         {lo, d2_.first, pos0 > Dflash2::kWindow ? pos0 - Dflash2::kWindow : 0});
   auto* out = static_cast<_Float16*>(checkpoint.dflash_window);
-  constexpr std::size_t kRow = Dflash2::kWindowRowBytes;
+  const std::size_t row_bytes = model_->dflash_->WindowRowBytes();
   std::size_t at = 0;
   for (std::size_t p = ring_lo; p < pass_lo;) {
     const std::size_t r = p % Dflash2::kRingRows;
     const std::size_t n = std::min(pass_lo - p, Dflash2::kRingRows - r);
-    (void)hipMemcpyAsync(reinterpret_cast<std::byte*>(out) + at * kRow,
-                         reinterpret_cast<const std::byte*>(d2_.ctx) + r * kRow,
-                         n * kRow, hipMemcpyDeviceToDevice, exec.stream());
+    (void)hipMemcpyAsync(
+        reinterpret_cast<std::byte*>(out) + at * row_bytes,
+        reinterpret_cast<const std::byte*>(d2_.ctx) + r * row_bytes,
+        n * row_bytes, hipMemcpyDeviceToDevice, exec.stream());
     at += n;
     p += n;
   }
   if (range != nullptr && pass_lo < boundary) {
     const std::size_t row = range->row + (pass_lo - pos0 - range->first);
-    model_->dflash_->Encode(exec.stream(),
-                            f.data + row * Dflash2::kFeatureValues,
-                            static_cast<int>(boundary - pass_lo),
-                            reinterpret_cast<_Float16*>(
-                                reinterpret_cast<std::byte*>(out) + at * kRow));
+    model_->dflash_->Encode(
+        exec.stream(), f.data + row * model_->dflash_->FeatureValues(),
+        static_cast<int>(boundary - pass_lo),
+        reinterpret_cast<_Float16*>(reinterpret_cast<std::byte*>(out) +
+                                    at * row_bytes));
     at += boundary - pass_lo;
   }
   checkpoint.dflash_rows = static_cast<std::uint32_t>(at);
@@ -1677,14 +1849,19 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
     return;
   // Every session proposes its whole block: the joint widths use them
   // (capping eight sessions at four drafts each cost 0.8%, at two 3.5%).
-  // Greedy sessions share one drafter pass. A batched pass rounds unlike a
-  // single one, and a sampled session's drafts decide its text, so each
-  // sampled session drafts alone: a seeded request replays in any batch.
+  // The sessions share one drafter pass. A sampled session's drafts decide
+  // its text, and a seeded request replays in any batch: Propose then rounds
+  // every row as when its session drafts alone, and the draft-vocabulary and
+  // whole-head requests take a pass each, so that its candidates do not
+  // depend on its neighbours.
   std::array<int, Dflash2::kMaxSessions> order{};
   std::iota(order.begin(), order.begin() + n, 0);
-  const int shared = static_cast<int>(
-      std::stable_partition(order.begin(), order.begin() + n,
-                            [&](int g) { return !rq[g].sampled; }) -
+  const bool any_sampled = std::any_of(rq.begin(), rq.begin() + n,
+                                       [](const auto& r) { return r.sampled; });
+  const int first = static_cast<int>(
+      std::stable_partition(
+          order.begin(), order.begin() + n,
+          [&](int g) { return !any_sampled || rq[g].subset; }) -
       order.begin());
   {
     const auto unsorted = rq;
@@ -1695,11 +1872,12 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
     }
   }
   auto& model = *requests.front().session->model_;
-  if (shared != 0)
+  if (first != 0)
     model.dflash_->Propose(model.executor_->stream(),
-                           std::span(rq).first(shared));
-  for (int g = shared; g < n; ++g)
-    model.dflash_->Propose(model.executor_->stream(), std::span(&rq[g], 1));
+                           std::span(rq).first(first));
+  if (first != n)
+    model.dflash_->Propose(model.executor_->stream(),
+                           std::span(rq).subspan(first, n - first));
   for (int g = 0; g < n; ++g)
     ConstrainDflash2Drafts(rq[g], *requests[who[g]].sampler);
   // A sampled session's width depends on its own drafts alone, as when it
@@ -1713,9 +1891,11 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       greedy[joint++] = g;
       continue;
     }
-    widths[g] = ChooseDflash2Width(rq[g].top.data(), rq[g].n,
-                                   requests[who[g]].session->d2_cal_sampled_,
-                                   p.base, Dflash2Costs::Draft(1), false);
+    // The rule it takes alone, with its own calibration and rate.
+    const auto& own = *requests[who[g]].session;
+    widths[g] = ChooseDflash2SessionWidth(rq[g].top.data(), rq[g].n,
+                                          own.d2_cal_sampled_, own.d2_costs_,
+                                          own.d2_rate_sampled_, p.base, false);
     fixed_rows += 1 + widths[g];
     ++fixed_sessions;
   }
@@ -1731,15 +1911,21 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       cal[j] = &requests[who[g]].session->D2Calibration();
       context = std::max<std::uint32_t>(context, pending[who[g]].base);
     }
+    const Dflash2Costs& costs = requests[who[greedy[0]]].session->d2_costs_;
     ChooseDflash2BatchWidths(joint, conf.data(), count.data(), cal.data(),
-                             context, Dflash2Costs::Draft(n), true,
+                             costs, context, costs.Draft(n), true,
                              joint_widths.data(), fixed_rows, fixed_sessions);
     for (int j = 0; j < joint; ++j)
       widths[greedy[j]] = joint_widths[j];
   }
-  for (int g = 0; g < n; ++g)
-    requests[who[g]].session->D2Append(pending[who[g]], rq[g], widths[g],
-                                       requests[who[g]].stop_at_eos);
+  for (int g = 0; g < n; ++g) {
+    auto& session = *requests[who[g]].session;
+    auto& p = pending[who[g]];
+    session.D2Append(p, rq[g], widths[g], requests[who[g]].stop_at_eos);
+    if (p.lookup == 0 && requests[who[g]].sampler->HasConstraint())
+      (void)session.AppendGrammarDraft(p, *requests[who[g]].sampler,
+                                       requests[who[g]].stop_at_eos, 1);
+  }
 }
 
 bool Session::PrepareDecode(const DecodeRequest& request,
@@ -1847,6 +2033,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->gate =
       pending->alone ? kMtpAloneGateProbability : kMtpGateProbability;
   pending->base = base;
+  pending->grammar_cap = cap;
   pending->speculative = true;
   pending->sampled = sampled;
   pending->gpu_greedy = gpu_greedy;
@@ -1861,7 +2048,24 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
   if (pending->lookup_cap != 0) {
-    lookup_.Extend(tokens_, sampled);
+    if (sampled) {
+      // Sampled requests normally index only their starting prompt. Once the
+      // current request closes its `<think>...</think>` block, that reasoning
+      // span is also immutable and frequently contains verbatim code/JSON/text
+      // emitted in the final answer; index strictly before `</think>` while
+      // keeping the live answer excluded.
+      const std::size_t source_end = SampledLookupSourceEnd();
+      const std::uint32_t request_start = lookup_.Save().request_start;
+      if (request_start != speculative::PromptLookup<>::kNoState &&
+          source_end > request_start) {
+        lookup_.Extend(std::span<const std::int32_t>(tokens_).first(source_end),
+                       false);
+      } else {
+        lookup_.Extend(tokens_, true);
+      }
+    } else {
+      lookup_.Extend(tokens_, false);
+    }
   }
   // A session decoding alone may verify a copy wider than the MTP
   // chain (Executor::ForwardWide): the shared projections read their
@@ -1906,9 +2110,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     model_->dflash_->Propose(exec.stream(), std::span(&rq, 1));
     ConstrainDflash2Drafts(rq, sampler);
     const auto& cal = sampled ? d2_cal_sampled_ : D2Calibration();
-    const int w = ChooseDflash2Width(rq.top.data(), rq.n, cal, base,
-                                     Dflash2Costs::Draft(1), !sampled);
+    const auto& rate = sampled ? d2_rate_sampled_ : D2Rate();
+    const int w = ChooseDflash2SessionWidth(rq.top.data(), rq.n, cal, d2_costs_,
+                                            rate, base, !sampled);
     D2Append(*pending, rq, w, stop_at_eos);
+    if (pending->lookup == 0 && sampler.HasConstraint())
+      (void)AppendGrammarDraft(*pending, sampler, stop_at_eos, 1);
     return true;
   }
   if (allow_subset && !SyncDraftVocab(error_msg))
@@ -1935,6 +2142,27 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->draft_confidence = draft_confidence_;
   if (!defer_head) {
     while (pending->chain.size() < pending->width) {
+      if (!sampled && sampler.HasConstraint()) {
+        auto tentative = sampler;
+        bool valid = true;
+        for (const auto token : pending->chain) {
+          if (token < 0 ||
+              !tentative.AllowsToken(static_cast<sampling::TokenId>(token))) {
+            valid = false;
+            break;
+          }
+          tentative.Accept(static_cast<sampling::TokenId>(token));
+        }
+        if (valid && (pending->draft < 0 ||
+                      !tentative.AllowsToken(
+                          static_cast<sampling::TokenId>(pending->draft)))) {
+          if (AppendGrammarDraft(*pending, sampler, stop_at_eos, 1))
+            break;
+          pending->width = pending->chain.size();
+          pending->speculative = pending->chain.size() > 1;
+          break;
+        }
+      }
       AppendDraft(*pending);
       if (stop_at_eos && model_->IsStopToken(pending->chain.back())) {
         pending->width = pending->chain.size();
@@ -1948,6 +2176,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
             pending->draft_confidence <
                 model_->traits().MtpAloneDropProbability())
           pending->chain.pop_back();
+        if (sampler.HasConstraint())
+          (void)AppendGrammarDraft(*pending, sampler, stop_at_eos, 1);
         pending->width = pending->chain.size();
         break;
       }
@@ -2148,6 +2378,18 @@ bool Session::FinishDecode(const DecodeRequest& request,
         std::min(pending.d2_drafts, keep - 1 + (result->stop ? 0 : 1));
     for (std::uint32_t j = 0; j < seen; ++j)
       cal.Observe(pending.d2_top[j], j + 1 < keep);
+    if (pending.grammar_draft != 0 && pending.d2_drafts != 0) {
+      const bool survived = keep > pending.d2_drafts;
+      if (pending.d2_free_last)
+        (sampled ? d2_free_sampled_ : d2_free_)
+            .Observe(pending.d2_chain, survived);
+      else
+        (sampled ? d2_chain_cal_sampled_ : d2_chain_cal_)
+            .Observe(pending.d2_chain, survived);
+    }
+    (sampled ? d2_rate_sampled_ : D2Rate())
+        .Observe(std::min(keep, 1 + pending.d2_drafts), pending.d2_drafts,
+                 base);
   }
   if (!gpu_verification || cpu_rows) {
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
@@ -2165,10 +2407,11 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // drafts: a copy that ended drafting early would otherwise make a perfect
   // chain look short, and the controller would probe shallower afterwards. A
   // rejected copy says nothing about the MTP head, so it is not a failure.
-  const std::uint32_t mtp_drafts = k - 1 - pending.lookup;
+  const std::uint32_t mtp_drafts =
+      k - 1 - pending.lookup - pending.grammar_draft;
   const std::uint32_t mtp_accepted = std::min(keep - 1, mtp_drafts);
   stats_.lookup += pending.lookup;
-  stats_.lookup_accepted += keep - 1 - mtp_accepted;
+  stats_.lookup_accepted += pending.lookup != 0 ? keep - 1 - mtp_accepted : 0;
   if (pending.lookup != 0) {
     lookup_.Observe(pending.lookup_start, pending.lookup,
                     keep - 1 - mtp_accepted);
@@ -2195,10 +2438,12 @@ bool Session::FinishDecode(const DecodeRequest& request,
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
   // A target stop ends the request; it does not classify the remaining
   // proposals as failed predictions.
-  draft_length_.Observe(observed,
-                        result->stop || mtp_all ? observed : mtp_drafts, base,
-                        pending.policy_concurrency, pending.sampled_subset_cost,
-                        pending.planned_greedy);
+  if (pending.grammar_draft == 0 || mtp_drafts != 0) {
+    draft_length_.Observe(observed,
+                          result->stop || mtp_all ? observed : mtp_drafts, base,
+                          pending.policy_concurrency,
+                          pending.sampled_subset_cost, pending.planned_greedy);
+  }
 
   // The next call knows the next sampled anchor. Defer draft catch-up until
   // then, retaining this session's target hidden rows across interleaving.
@@ -2248,7 +2493,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
     valid_ = true;
     return true;
   }
-  if (pending.lookup != 0)
+  if (pending.lookup != 0 || pending.grammar_draft != 0)
     BatchPolicy().SkipCycle();
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
@@ -2501,8 +2746,30 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       if (requests[i].session->session_->Cancelled() || !p.speculative ||
           p.chain.size() >= p.width)
         continue;
-      AppendDraft(p);
       auto& session = *requests[i].session;
+      if (!p.sampled && requests[i].sampler->HasConstraint()) {
+        auto tentative = *requests[i].sampler;
+        bool valid = true;
+        for (const auto token : p.chain) {
+          if (token < 0 ||
+              !tentative.AllowsToken(static_cast<sampling::TokenId>(token))) {
+            valid = false;
+            break;
+          }
+          tentative.Accept(static_cast<sampling::TokenId>(token));
+        }
+        if (valid &&
+            (p.draft < 0 ||
+             !tentative.AllowsToken(static_cast<sampling::TokenId>(p.draft)))) {
+          if (!session.AppendGrammarDraft(p, *requests[i].sampler,
+                                          requests[i].stop_at_eos, 1)) {
+            p.width = p.chain.size();
+            p.speculative = p.chain.size() > 1;
+          }
+          continue;
+        }
+      }
+      AppendDraft(p);
       if (requests[i].stop_at_eos &&
           session.model_->IsStopToken(p.chain.back())) {
         p.width = p.chain.size();
@@ -2518,6 +2785,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           p.chain.pop_back();
           p.speculative = p.chain.size() > 1;
         }
+        if (requests[i].sampler->HasConstraint())
+          (void)session.AppendGrammarDraft(p, *requests[i].sampler,
+                                           requests[i].stop_at_eos, 1);
         p.width = p.chain.size();
         continue;
       }

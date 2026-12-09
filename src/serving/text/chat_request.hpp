@@ -67,8 +67,7 @@ struct DecodedChatRequest {
 /// rethrown.
 std::optional<HttpResponse> DecodeChatRequest(
     ChatApi api, std::string_view body,
-    const ChatDecodeEnvironment& environment, bool require_model,
-    DecodedChatRequest* output);
+    const ChatDecodeEnvironment& environment, DecodedChatRequest* output);
 
 std::optional<HttpResponse> DecodeLora(std::string_view body, std::size_t count,
                                        std::vector<ext::TextLoraScale>* output);

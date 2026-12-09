@@ -216,7 +216,7 @@ struct InferenceBackend::Impl {
       const std::vector<std::string>& stop_sequences = {},
       InitialOutputState initial = InitialOutputState::kContent,
       bool cache_persist = true, bool chat_template = false,
-      LoraSnapshot lora = {}) {
+      bool cache_capture = true, LoraSnapshot lora = {}) {
     Result result;
     result.prompt_tokens = prompt_tokens.size();
     result.client_id = client_id.empty() ? "anonymous" : client_id;
@@ -239,6 +239,7 @@ struct InferenceBackend::Impl {
             .lora = std::move(lora),
             .cache_prompt = cache_prompt,
             .cache_persist = cache_persist,
+            .cache_capture = cache_capture,
             .cache_prefix_tokens = cache_prefix_tokens,
             .stop_sequences = stop_sequences,
             .chat_template = chat_template,
@@ -570,7 +571,7 @@ InferenceBackend::Result InferenceBackend::complete(
     const sampling::SamplingConfig& sampling_config,
     const CancellationCheck& is_cancelled, const TokenCallback& on_token,
     std::string_view client_id, const std::vector<std::string>& stop_sequences,
-    bool cache_prompt, bool cache_persist) {
+    bool cache_prompt, bool cache_persist, bool cache_capture) {
   const auto request_start = Clock::now();
   const auto state = impl_->Snapshot();
   if (state == nullptr) {
@@ -582,7 +583,7 @@ InferenceBackend::Result InferenceBackend::complete(
       state, std::move(prompt_tokens), request_start, max_tokens,
       sampling_config, is_cancelled, on_token, std::string(client_id), {},
       cache_prompt, 0, stop_sequences, InitialOutputState::kContent,
-      cache_persist, false, std::move(selection));
+      cache_persist, false, cache_capture, std::move(selection));
 }
 
 InferenceBackend::Result InferenceBackend::chat(
@@ -623,7 +624,7 @@ InferenceBackend::Result InferenceBackend::Impl::Chat(
       effective_sampling, is_cancelled, on_token, request.client_id,
       std::move(prompt->context), request.cache_prompt,
       prompt->cache_prefix_tokens, request.stop_sequences, initial,
-      request.cache_persist, true, std::move(selection));
+      request.cache_persist, true, request.cache_capture, std::move(selection));
 }
 
 std::shared_ptr<InferenceBackend::GenerationRequest>
@@ -633,14 +634,14 @@ InferenceBackend::start_complete(
     const CancellationCheck& is_cancelled, bool stream_output, bool ignore_eos,
     std::string_view client_id, const std::vector<std::string>& stop_sequences,
     bool return_progress, bool cache_prompt, bool cache_persist,
-    std::span<const ext::TextLoraScale> lora) {
+    bool cache_capture, std::span<const ext::TextLoraScale> lora) {
   const auto request_start = Clock::now();
   const auto state = impl_->Snapshot();
   if (state == nullptr) {
     return TextGenerationBackend::start_complete(
         prompt, max_tokens, sampling_config, is_cancelled, stream_output,
         ignore_eos, client_id, stop_sequences, return_progress, cache_prompt,
-        cache_persist, lora);
+        cache_persist, cache_capture, lora);
   }
   auto selection = state->Admit(lora);
   auto prompt_tokens = state->scheduler->runner().Tokenize(prompt);
@@ -655,6 +656,7 @@ InferenceBackend::start_complete(
           .lora = std::move(selection),
           .cache_prompt = cache_prompt,
           .cache_persist = cache_persist,
+          .cache_capture = cache_capture,
           .cache_prefix_tokens = 0,
           .stop_at_eos = !ignore_eos,
           .stop_sequences = stop_sequences,
@@ -719,6 +721,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .lora = std::move(selection),
           .cache_prompt = request.cache_prompt,
           .cache_persist = request.cache_persist,
+          .cache_capture = request.cache_capture,
           .cache_prefix_tokens = prompt->cache_prefix_tokens,
           .stop_sequences = request.stop_sequences,
           .return_progress = request.return_progress,

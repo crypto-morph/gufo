@@ -1038,7 +1038,8 @@ struct TextGenerationScheduler::Impl {
     for (const auto* list : residents) {
       for (const auto& resident : *list) {
         // Another selection's checkpoint is no prefix of this prompt's.
-        if (IsTerminal(resident) || !resident->runner_request ||
+        if (IsTerminal(resident) || !resident->cache_capture ||
+            !resident->runner_request ||
             resident->runner_request.prefill_complete() ||
             resident->lora.Selection() != request->lora.Selection())
           continue;
@@ -1227,9 +1228,8 @@ struct TextGenerationScheduler::Impl {
   // between two checks.
   static constexpr std::size_t kStateLeadTokens = 1024;
 
-  /// Reserves the tokens `request` claims at admission, reclaiming idle
-  /// sessions' state when short. False when they do not fit now; throws
-  /// for a request that can never fit.
+  /// Reserves the tokens `request` claims at admission, reclaiming idle state
+  /// when short; throws when `request` can never fit.
   [[nodiscard]] bool ReserveState(
       const std::shared_ptr<ScheduledRequest>& request) {
     if (request->state_ticket)
@@ -1242,8 +1242,10 @@ struct TextGenerationScheduler::Impl {
           "prompt has " + std::to_string(request->prompt.size()) +
               " tokens but the shared session state holds at most " +
               std::to_string(runner_pool->MaxPromptTokens()));
-    auto ticket = runner_pool->ReserveState(*tokens, request->prompt,
-                                            request->CacheInputs());
+    auto ticket = runner_pool->ReserveState(
+        *tokens, request->prompt, request->CacheInputs(),
+        request->cache_prompt, request->cache_prefix_tokens,
+        request->cache_capture);
     if (!ticket)
       return false;
     request->state_ticket = std::move(*ticket);
@@ -1507,7 +1509,7 @@ struct TextGenerationScheduler::Impl {
             request->publication_wait_exhausted
                 ? request->publication.checkpoint_id
                 : 0,
-            request->lora);
+            request->cache_capture, request->lora);
         // What the session did not claim returns to the budget.
         request->state_ticket.reset();
         // Each admission may restore or capture a checkpoint of its own.
@@ -3083,6 +3085,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       RequestLora(std::move(metadata.lora), request->prompt_context.get());
   request->cache_prompt = metadata.cache_prompt;
   request->cache_persist = metadata.cache_persist;
+  request->cache_capture = metadata.cache_capture;
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (#1154). Comparing

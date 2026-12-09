@@ -1,6 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/platform/os/module.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -666,7 +667,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                  "MTP argmax preparation", error_msg))
     return nullptr;
   if (e->dflash2()) {
-    const std::size_t row = std::size_t{d2::kFeat} * sizeof(_Float16);
+    const std::size_t row = e->DflashFeatureValues() * sizeof(_Float16);
     if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
                          kWideRows * row),
                "DFlash2 features", error_msg) ||
@@ -770,6 +771,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
   e->router_fused_state_ =
       Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
+  e->moe_down_q8_state_ = Alloc<std::uint32_t>(
+      a, std::size_t{32} * (kMoeDownQ8Rows / 32), error_msg);
   e->indexer_fused_state_ =
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
   e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
@@ -819,8 +822,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
-  s.logits =
-      f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  // A prefill pass's head also takes its checkpoints' last rows.
+  s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1074,6 +1077,10 @@ bool Executor::CarveRowScratch(
   s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
   s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
   s.res = f32(T * hc_dim);
+  s.res16 = options_.bf16_prefill_residual
+                ? static_cast<std::uint16_t*>(
+                      bytes(T * hc_dim * sizeof(std::uint16_t)))
+                : nullptr;
   s.xn = f32(T * hc_dim);
   s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
   s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
@@ -1207,7 +1214,12 @@ void Executor::ReleaseWidePasses() const {
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   decode_overlap_ = false;
-  if (!allow_decode_overlap_)
+  // rocprofiler-sdk (rocprofv3) deadlocks on a decode graph whose shared
+  // expert runs on the side stream: its queue interception threads wait on
+  // the cross-queue dependency before writing the packet that satisfies it.
+  // Profiled runs keep the serial layout, whose outputs are the same.
+  if (!allow_decode_overlap_ ||
+      platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
   // Only Q8_0 shared experts overlap (see Moe).
