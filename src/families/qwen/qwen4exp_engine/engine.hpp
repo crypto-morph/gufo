@@ -478,7 +478,9 @@ private:
   [[nodiscard]] MtpBatchController& BatchPolicy() const noexcept;
   /// The greedy DFlash2 calibration of this session's target.
   [[nodiscard]] Dflash2Calibration& D2Calibration() noexcept;
+  [[nodiscard]] const Dflash2Calibration& D2Calibration() const noexcept;
   [[nodiscard]] Dflash2Rate& D2Rate() noexcept;
+  [[nodiscard]] const Dflash2Rate& D2Rate() const noexcept;
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;

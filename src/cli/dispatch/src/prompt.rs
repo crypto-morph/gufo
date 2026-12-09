@@ -378,15 +378,15 @@ pub(crate) fn parse(
             if lora.requested() && parsed.bytes(options.model).unwrap_or_default().is_empty() {
                 return CommandLine::Error(b"text adapter options require --model".to_vec());
             }
-            if options.prompt.is_some_and(|p| parsed.flag(p[2])) {
-                if let Err(message) = lora.reject(
+            if options.prompt.is_some_and(|p| parsed.flag(p[2]))
+                && let Err(message) = lora.reject(
                     &options.parser,
                     &parsed,
                     &[b"--system", b"--think"],
                     b" requires chat framing with text LoRA",
-                ) {
-                    return CommandLine::Error(message);
-                }
+                )
+            {
+                return CommandLine::Error(message);
             }
             if let Err(message) = lora.reject(
                 &options.parser,

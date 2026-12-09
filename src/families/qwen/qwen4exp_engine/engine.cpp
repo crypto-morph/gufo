@@ -679,6 +679,14 @@ Dflash2Rate& Session::D2Rate() noexcept {
   return session_->lora_ ? d2_rate_adapted_ : d2_rate_;
 }
 
+const Dflash2Calibration& Session::D2Calibration() const noexcept {
+  return session_->lora_ ? d2_cal_adapted_ : d2_cal_;
+}
+
+const Dflash2Rate& Session::D2Rate() const noexcept {
+  return session_->lora_ ? d2_rate_adapted_ : d2_rate_;
+}
+
 void Session::ResetDraftPolicy() {
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
