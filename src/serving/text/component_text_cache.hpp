@@ -17,6 +17,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/component_cache_metrics.hpp"
 #include "src/serving/text/continuation_types.hpp"
+#include "src/serving/text/device_identity.hpp"
 #include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
@@ -178,10 +179,11 @@ public:
   // without shared state.
   [[nodiscard]] std::size_t StateBytesFor(std::size_t tokens) const;
   // Reserves `bytes` for `prompt`, crediting and pinning the idle live
-  // frontier `prompt` continues when `reuse` is set, and reclaiming other
-  // sessions' state when short. A read-only request (`capture` false) keeps
-  // that frontier pinned while it first tries to fit beside it, reclaiming
-  // only state no disk write reads, and is credited with it otherwise.
+  // frontier `prompt` continues in the context's adapter selection when `reuse`
+  // is set, and reclaiming other sessions' state when short. A read-only
+  // request (`capture` false) keeps that frontier pinned while it first tries
+  // to fit beside it, reclaiming only state no disk write reads, and is
+  // credited with it otherwise.
   [[nodiscard]] std::optional<StateClaim> ReserveState(
       std::size_t bytes, std::span<const ContinuationToken> prompt,
       const TextPromptContext* context,

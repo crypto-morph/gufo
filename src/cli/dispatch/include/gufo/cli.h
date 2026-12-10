@@ -293,6 +293,7 @@ typedef struct GufoCliServeImage {
   size_t lora_count;
   const GufoCliServeLoraDefault* lora_defaults;
   size_t lora_default_count;
+  GufoCliUnsigned steps_default;
 } GufoCliServeImage;
 
 /* `gufo serve tts` (`tts`) or `asr`. `voices` are in command-line order;
@@ -333,6 +334,17 @@ typedef struct GufoCliServeRerank {
   size_t served_model_name_count;
 } GufoCliServeRerank;
 
+/* An experimental media modality: `modality` is the subcommand,
+   "audio-generation", "frame-postprocess" or "object-generation". */
+typedef struct GufoCliServeMedia {
+  GufoCliBytes modality;
+  GufoCliBytes model;
+  GufoCliString root;
+  GufoCliUnsigned ttl_seconds;
+  const GufoCliBytes* served_model_names;
+  size_t served_model_name_count;
+} GufoCliServeMedia;
+
 /* The parsed `gufo serve` command line: exactly one modality is non-null.
    `provider_options` were declared for `provider_command`, which is empty
    for video. */
@@ -348,6 +360,7 @@ typedef struct GufoCliServeRequest {
   const GufoCliServeEmbedding* embedding;
   const GufoCliServeDecision* decision;
   const GufoCliServeRerank* rerank;
+  const GufoCliServeMedia* media;
 } GufoCliServeRequest;
 /* Validates the request, loads the model and serves until shutdown, over
    the registry the command opened; sets `print_usage` when the usage
