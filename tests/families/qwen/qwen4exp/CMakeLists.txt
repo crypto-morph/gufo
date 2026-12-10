@@ -300,9 +300,10 @@ if (TARGET gufo_qwen38_flash_next_hip)
     LABELS "qwen38_flash_next;qwen4exp;hip;gpu;gfx1151;external-model"
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 3600)
 endif()
-# Qwen4-35B-A3B has no DFlash2 drafter: pass "-" for DFLASH2 and the first
-# shard as MTP for its built-in head. CTest reads QWEN4_35B_A3B_MODEL and
-# QWEN4_35B_A3B_MTP_MODEL (the first shard) and optionally _TEXT_LORA. Build
+# Qwen4-35B-A3B: pass the first shard as MTP for its built-in head, and
+# gufo-org/Qwen4-35B-A3B-DFlash2-GGUF's Q4_K_M file as DFLASH2 or "-" to skip the DFlash2 pass.
+# CTest reads QWEN4_35B_A3B_MODEL and QWEN4_35B_A3B_MTP_MODEL (the first
+# shard) and optionally _DFLASH_MODEL and _TEXT_LORA. Build
 # the qwen4_35b_a3b_text_lora_test target by name: no aggregate target
 # includes it.
 if (TARGET gufo_qwen4_35b_a3b_hip)

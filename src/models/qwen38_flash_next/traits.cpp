@@ -109,14 +109,14 @@ public:
       const noexcept override {
     return kMtpCosts;
   }
+  [[nodiscard]] const qwen4exp::Dflash2PolicyTable& dflash2_policy()
+      const noexcept override {
+    return kDflash2Policy;
+  }
   // The 96 trunk residual writers, qualified with the MTP head and the
   // DFlash2 drafter (tests/families/qwen/qwen4exp/text_lora_test.cpp).
   [[nodiscard]] qwen4exp::LoraSites TextLoraSites() const noexcept override {
     return {.mixer_out = true, .shared_down = true};
-  }
-  [[nodiscard]] const qwen4exp::Dflash2PolicyTable& dflash2_policy()
-      const noexcept override {
-    return kDflash2Policy;
   }
 };
 

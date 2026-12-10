@@ -5301,6 +5301,46 @@ void TestSharedStateContinuesOverHalfCapFrontier() {
          "ledger returns to zero after over-half-cap continuation test");
 }
 
+// An adapted conversation reserves its next turn against its own selection's
+// frontier. Over half of the shared cap, the second turn continues that live
+// frontier in place, without reclaiming it and restoring its snapshot.
+void TestAdaptedTurnContinuesItsLiveFrontier() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384;  // 16 pages at full context
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  gufo::server::TextLoraRegistry registry(*runner, {{{"a", 1}}, false});
+  auto scheduler = std::make_unique<TextGenerationScheduler>(
+      std::make_shared<TextRunnerPool>(runner, 3));
+  TextRequestMetadata metadata{};
+  metadata.lora = registry.Admit({});
+
+  auto prompt = LabeledPrompt(40, 10000);
+  const auto first =
+      scheduler->Submit(prompt, 1, 0.0F, {}, false, metadata).Wait();
+  Expect(!first.cancelled && first.tokens.size() == 1,
+         "adapted turn 1 completes at 10,001 tokens (>50% of 16-page cap)");
+  const auto frontier = prompt.size() + 1;
+  prompt.push_back(first.tokens[0]);
+  for (int i = 0; i < 200; ++i)
+    prompt.push_back(500 + i);
+  const auto second =
+      scheduler->Submit(prompt, 1, 0.0F, {}, false, metadata).Wait();
+  Expect(!second.cancelled && second.tokens.size() == 1 &&
+             second.cached_prompt_tokens == frontier &&
+             second.cache_restore_bytes == 0,
+         "adapted turn 2 continues its live frontier (cached " +
+             std::to_string(second.cached_prompt_tokens) + ", restored " +
+             std::to_string(second.cache_restore_bytes) + " bytes)");
+
+  scheduler.reset();
+  control->accounts.clear();
+  Expect(gufo::mem::StateLedger::Process().ChargedBytes() == 0 &&
+             gufo::mem::StateLedger::Process().PromiseCap() == 0,
+         "ledger returns to zero after the adapted continuation test");
+}
+
 // 1,000-step randomized property check across 4 sessions sharing 1.5x full
 // context (24 pages over 16,384-token sessions): mixes over-half-cap multi-turn
 // continuations, branches, cold prompts, cache_prompt=false requests, and
@@ -5705,6 +5745,7 @@ int main() {
   TestMaximumPendingLimitsAdmitWithAFreeSession();
   TestSharedStateWaitsInOrder();
   TestSharedStateContinuesOverHalfCapFrontier();
+  TestAdaptedTurnContinuesItsLiveFrontier();
   TestSharedStateRandomizedProperty();
   TestSharedStatePausesThenPreempts();
   TestRestoreCopiesRunBesideDecoders();

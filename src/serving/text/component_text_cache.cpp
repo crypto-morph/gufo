@@ -4143,7 +4143,6 @@ std::optional<ComponentTextCache::StateClaim> ComponentTextCache::ReserveState(
     });
     if (impl_->catalog)
       impl_->catalog->Reconcile();
-    // An adapter selection continues only its own frontiers (TreeOf).
     const auto* compatibility =
         reuse ? impl_->TreeOf(SelectionOf(context)) : nullptr;
     if (compatibility) {
@@ -4352,15 +4351,13 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
     const std::lock_guard lock(impl_->mutex);
     if (reuse) {
       const auto input = Inputs(prompt.size(), context);
-      const auto* compatibility = impl_->TreeOf(SelectionOf(context));
-      const auto found =
-          compatibility
-              ? impl_->index.Lookup({*compatibility, prompt, input,
-                                     std::min(stable, prompt.size()),
-                                     /*reuse=*/true})
-              : cache::PrefixLookup{};
-      if (found.selected && found.selected->live)
-        keep = found.selected->live->slot.value - 1;
+      if (const auto* compatibility = impl_->TreeOf(SelectionOf(context))) {
+        const auto found = impl_->index.Lookup({*compatibility, prompt, input,
+                                                std::min(stable, prompt.size()),
+                                                /*reuse=*/true});
+        if (found.selected && found.selected->live)
+          keep = found.selected->live->slot.value - 1;
+      }
     }
     for (std::size_t i = 0; i < impl_->entries.size(); ++i) {
       auto& entry = *impl_->entries[i];

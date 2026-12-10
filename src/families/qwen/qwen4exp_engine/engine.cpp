@@ -675,15 +675,11 @@ Dflash2Calibration& Session::D2Calibration() noexcept {
   return session_->lora_ ? d2_cal_adapted_ : d2_cal_;
 }
 
+Dflash2Calibration& Session::D2ChainCalibration() noexcept {
+  return session_->lora_ ? d2_chain_cal_adapted_ : d2_chain_cal_;
+}
+
 Dflash2Rate& Session::D2Rate() noexcept {
-  return session_->lora_ ? d2_rate_adapted_ : d2_rate_;
-}
-
-const Dflash2Calibration& Session::D2Calibration() const noexcept {
-  return session_->lora_ ? d2_cal_adapted_ : d2_cal_;
-}
-
-const Dflash2Rate& Session::D2Rate() const noexcept {
   return session_->lora_ ? d2_rate_adapted_ : d2_rate_;
 }
 
@@ -1559,7 +1555,7 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
 
 std::size_t Session::D2GrammarRows(PendingDecode& pending,
                                    const sampling::SamplerState& sampler,
-                                   std::size_t available) const {
+                                   std::size_t available) {
   // Grammar tokens survive only with every DFlash2 draft before them, and
   // each adds a verification row: verify them as the width policy would a
   // draft of that survival, learned from the cycles that verified grammar
@@ -1582,8 +1578,9 @@ std::size_t Session::D2GrammarRows(PendingDecode& pending,
     expect += estimate;
   }
   pending.d2_chain = static_cast<float>(estimate);
-  double survive = (pending.sampled ? d2_chain_cal_sampled_ : d2_chain_cal_)
-                       .Estimate(pending.d2_chain);
+  double survive =
+      (pending.sampled ? d2_chain_cal_sampled_ : D2ChainCalibration())
+          .Estimate(pending.d2_chain);
   if (pending.d2_free_last)
     survive *= (pending.sampled ? d2_free_sampled_ : d2_free_).Ratio();
   const int rows = static_cast<int>(pending.chain.size());
@@ -2398,7 +2395,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
         (sampled ? d2_free_sampled_ : d2_free_)
             .Observe(pending.d2_chain, survived);
       else
-        (sampled ? d2_chain_cal_sampled_ : d2_chain_cal_)
+        (sampled ? d2_chain_cal_sampled_ : D2ChainCalibration())
             .Observe(pending.d2_chain, survived);
     }
     (sampled ? d2_rate_sampled_ : D2Rate())

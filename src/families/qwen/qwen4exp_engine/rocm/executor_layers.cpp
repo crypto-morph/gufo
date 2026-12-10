@@ -1958,8 +1958,6 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed expert vector projections failed");
       return false;
     }
-    // The gated launch left the F32 SwiGLU rows, the down input, in gate_e
-    // in (token, slot) order, as the unfused route below does.
     if (lora)
       pass_lora_->AddIndexed(*lora, s_.gate_e, s_.down_e, slots,
                              {s_.ids, nullptr, nullptr}, stream_);

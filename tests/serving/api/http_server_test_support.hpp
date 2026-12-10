@@ -132,7 +132,7 @@ public:
       const CancellationCheck& cancellation, bool stream, bool ignore_eos,
       std::string_view client_id,
       const std::vector<std::string>& stop_sequences, bool return_progress,
-      bool cache_prompt, bool cache_persist, bool cache_capture = true,
+      bool cache_prompt, bool cache_persist, bool cache_capture,
       std::span<const gufo::ext::TextLoraScale> lora = {}) override {
     if (reject_memory)
       throw gufo::server::TextGenerationError(

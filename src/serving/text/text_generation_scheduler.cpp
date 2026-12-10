@@ -1243,9 +1243,8 @@ struct TextGenerationScheduler::Impl {
               " tokens but the shared session state holds at most " +
               std::to_string(runner_pool->MaxPromptTokens()));
     auto ticket = runner_pool->ReserveState(
-        *tokens, request->prompt, request->CacheInputs(),
-        request->cache_prompt, request->cache_prefix_tokens,
-        request->cache_capture);
+        *tokens, request->prompt, request->CacheInputs(), request->cache_prompt,
+        request->cache_prefix_tokens, request->cache_capture);
     if (!ticket)
       return false;
     request->state_ticket = std::move(*ticket);

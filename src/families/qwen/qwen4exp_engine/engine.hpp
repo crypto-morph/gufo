@@ -471,26 +471,22 @@ private:
   /// Grammar tokens (0 .. available) worth verifying after DFlash2 drafts.
   [[nodiscard]] std::size_t D2GrammarRows(PendingDecode& pending,
                                           const sampling::SamplerState& sampler,
-                                          std::size_t available) const;
+                                          std::size_t available);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
   /// The batched draft policy of this session's target (stock or adapted).
   [[nodiscard]] MtpBatchController& BatchPolicy() const noexcept;
-  /// The greedy DFlash2 calibration of this session's target.
+  /// The greedy DFlash2 calibration and long-run rate of this session's
+  /// target.
   [[nodiscard]] Dflash2Calibration& D2Calibration() noexcept;
-  [[nodiscard]] const Dflash2Calibration& D2Calibration() const noexcept;
+  [[nodiscard]] Dflash2Calibration& D2ChainCalibration() noexcept;
   [[nodiscard]] Dflash2Rate& D2Rate() noexcept;
-  [[nodiscard]] const Dflash2Rate& D2Rate() const noexcept;
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   /// Digest of the installed adapter selection, empty for stock. Snapshots
   /// carry it and restore only under the same selection.
   std::vector<std::uint8_t> lora_identity_;
-  /// Greedy DFlash2 acceptance under adapters, so a stock request's widths
-  /// never depend on adapted history (d2_cal_ is the stock one).
-  Dflash2Calibration d2_cal_adapted_{model_->traits().dflash2_policy(),
-                                     false};
   std::vector<std::int32_t> tokens_;
   std::vector<float> logits_;
   std::int32_t draft_token_{0};
@@ -551,8 +547,6 @@ private:
   Dflash2Calibration d2_cal_sampled_{model_->traits().dflash2_policy(), true};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
-  /// The greedy long-run rate under adapters, apart like d2_cal_adapted_.
-  Dflash2Rate d2_rate_adapted_{d2_costs_};
   /// P(every DFlash2 draft survives | its calibrated estimate), observed on
   /// cycles that verify grammar tokens after the drafts.
   Dflash2Calibration d2_chain_cal_{Dflash2ChainPrior()};
@@ -561,6 +555,12 @@ private:
   /// string, picking a value): observed over / estimated survivals, recent
   /// cycles weighing most, since such guesses succeed or fail by context.
   Dflash2ChainRatio d2_free_{}, d2_free_sampled_{};
+  /// Greedy DFlash2 acceptance and long-run rate under adapters, so a stock
+  /// request's widths never depend on adapted history (d2_cal_ and d2_rate_
+  /// are the stock ones).
+  Dflash2Calibration d2_cal_adapted_{model_->traits().dflash2_policy(), false};
+  Dflash2Calibration d2_chain_cal_adapted_{Dflash2ChainPrior()};
+  Dflash2Rate d2_rate_adapted_{d2_costs_};
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
     d2_cal_sampled_ =

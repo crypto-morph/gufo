@@ -51,6 +51,12 @@
 namespace gufo::models::qwen4exp {
 struct LoraTestAccess {
   static auto& State(Session& session) { return *session.session_; }
+  static auto ChainEstimates(Session& session) {
+    auto estimates = Dflash2ChainPrior();
+    for (auto& value : estimates)
+      value = session.D2ChainCalibration().Estimate(static_cast<float>(value));
+    return estimates;
+  }
   static auto& Executor(Model& model) { return *model.executor_; }
 };
 }  // namespace gufo::models::qwen4exp
@@ -142,9 +148,17 @@ struct ExecutorTestAccess {
     const auto& c = exec.config();
     const std::uint32_t used = c.num_experts_used, ff = c.expert_ff,
                         hidden = c.hidden_size;
-    enum Route { kDecode, kMatrix, kPrefill, kBatch };
-    constexpr std::array<std::uint32_t, 4> rows{3, 40, 40, 13};
-    std::array<std::unique_ptr<test::DeviceBuffer<float>>, 4> inputs;
+    enum Route {
+      kDecode,
+      kMatrix,
+      kPrefill,
+      kBatch,
+      kSingle,
+      kMidDecode,
+      kShortPrefill
+    };
+    constexpr std::array<std::uint32_t, 7> rows{3, 40, 40, 13, 1, 13, 3};
+    std::array<std::unique_ptr<test::DeviceBuffer<float>>, rows.size()> inputs;
     test::dense_lora::Generator gen(5101);
     for (std::size_t r = 0; r < rows.size(); ++r) {
       std::vector<float> x(std::size_t{rows[r]} * hidden);
@@ -179,8 +193,17 @@ struct ExecutorTestAccess {
       exec.DropReadyQ8();
       exec.q8t_src_ = nullptr;
       exec.half_src_ = nullptr;
-      const PrefillPhase phase(route == kPrefill);
-      *half = route != kDecode && route != kBatch && exec.WmmaExperts(l, n);
+      const PrefillPhase phase(route == kPrefill || route == kShortPrefill);
+      if (route == kSingle) {
+        // Decode's HC mixer leaves a ready Q8_1 row for the fused routed
+        // launch.
+        const auto* x = inputs[route]->data();
+        Require(qwen4exp_mmq_quantize_q8_1(x, base.mixed_q8_1, 1, hidden,
+                                           exec.stream()) == 0,
+                "quantizing the single decode row");
+        exec.mixed_q8_ready_ = {x, base.mixed_q8_1, 1, hidden};
+      }
+      *half = route != kBatch && exec.WmmaExperts(l, n);
       exec.pass_lora_ = plan;
       const bool ok = route == kBatch ? exec.MoeBatch(l, inputs[route]->data(),
                                                       output.data(), n, &error)
@@ -227,7 +250,7 @@ struct ExecutorTestAccess {
     };
     double worst_f32 = 0, worst_f16 = 0, worst_weighted = 0;
     // decode, WMMA, tiled, prefill WMMA, prefill tiled, vector, chunked
-    std::array<unsigned, 7> taken{};
+    std::array<unsigned, 11> taken{};
     unsigned distinct_weights = 0, permuted = 0, repeated = 0, layers = 0;
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       const auto& l = exec.model_->layers()[il];
@@ -256,17 +279,21 @@ struct ExecutorTestAccess {
       hip::DeviceLoraPlan plan;
       plan.sites.resize(full.sites.size());
       plan.sites[site] = full.sites[site];
-      for (const Route route : {kDecode, kMatrix, kPrefill, kBatch}) {
+      for (const Route route : {kDecode, kMatrix, kPrefill, kBatch, kSingle,
+                                kMidDecode, kShortPrefill}) {
         bool half = false;
         const auto stock = run(l, route, nullptr, &half);
         const auto active = run(l, route, &plan, &half);
         const bool vector = (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
                              l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
                             l.ffn_up_exps.type == l.ffn_gate_exps.type;
-        ++taken[route == kDecode    ? 0
-                : route == kMatrix  ? (half ? 1 : 2)
-                : route == kPrefill ? (half ? 3 : 4)
-                                    : (vector ? 5 : 6)];
+        ++taken[route == kSingle ? (exec.FusedDownInput(l) && !half ? 7 : 8)
+                : route == kMidDecode    ? 9
+                : route == kShortPrefill ? 10
+                : route == kDecode       ? 0
+                : route == kMatrix       ? (half ? 1 : 2)
+                : route == kPrefill      ? (half ? 3 : 4)
+                                         : (vector ? 5 : 6)];
         Require(stock.ids == active.ids &&
                     test::dense_lora::BitEqual(stock.weights, active.weights) &&
                     test::dense_lora::BitEqual(stock.x, active.x),
@@ -376,7 +403,9 @@ struct ExecutorTestAccess {
               << ", WMMA " << taken[1] << ", tiled " << taken[2]
               << ", prefill WMMA " << taken[3] << ", prefill tiled " << taken[4]
               << ", packed vector " << taken[5] << ", packed chunked "
-              << taken[6] << "; FP32 worst=" << worst_f32
+              << taken[6] << ", single fused " << taken[7]
+              << ", single fallback " << taken[8] << ", mid decode " << taken[9]
+              << ", short prefill " << taken[10] << "; FP32 worst=" << worst_f32
               << " FP16 worst=" << worst_f16
               << " weighted worst=" << worst_weighted << " limit=1\n";
   }
@@ -1363,6 +1392,131 @@ void CheckDraftLanes(q::Model& m, const Selection& selected, bool cancel,
                "drafted and accepted per step, logits)\n";
 }
 
+// Greedy verification follows the constrained AR target. Two lanes with
+// distinct prompts and seeds share each DFlash2 pass, and a seeded lane must
+// draw the tokens it draws alone. A sampled lane's drafts decide its text, so
+// a lane given its neighbour's proposals departs from its reference.
+void CheckDflash2Batches(q::Model& m, const Selection& selection) {
+  std::string error;
+  const std::array prompts{
+      m.Tokenize("List the planets as JSON objects with a planet_name field."),
+      m.Tokenize("Write a short poem about Mars, then name its two moons.")};
+  auto constraint = std::make_shared<sampling::TokenConstraint>();
+  constraint->grammar = sampling::JsonConstraint::Compile(json::parse(
+                                                              R"({
+            "type":"object", "additionalProperties":false,
+            "properties":{"planets":{
+              "type":"array", "minItems":5,
+              "items":{
+                "type":"object", "additionalProperties":false,
+                "properties":{"planet_name":{"enum":["Mercury","Venus","Earth","Mars"]}},
+                "required":["planet_name"]
+              }
+            }},
+            "required":["planets"]
+          })"),
+                                                          true);
+  const auto& tokenizer = m.tokenizer();
+  constraint->vocabulary = std::make_shared<sampling::ConstraintVocabulary>(
+      tokenizer.GetVocabSize(), [&](std::uint32_t id) {
+        return sampling::ConstraintVocabulary::Piece{
+            tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
+      });
+  auto make = [&](Mode mode, const std::vector<std::int32_t>& prompt) {
+    auto s = m.CreateSession(mode, 2048, &error);
+    Require(bool(s), error);
+    s->InstallLora(selection);
+    Require(s->Sync(prompt, &error), error);
+    return s;
+  };
+  constexpr std::size_t count = 40;
+  for (const bool sampled : {false, true}) {
+    std::array<sampling::SamplingConfig, 2> configs;
+    for (std::size_t lane = 0; lane < configs.size(); ++lane) {
+      auto& config = configs[lane];
+      config.temperature = sampled ? 0.7F : 0.F;
+      config.top_k = 16;
+      config.seed = lane == 0 ? 713 : 4099;
+      if (!sampled)
+        config.constraint = constraint;
+    }
+    const auto reference = [&](q::Session& s, const auto& cfg) {
+      sampling::SamplerState sampler(cfg);
+      std::vector<std::int32_t> ids;
+      while (ids.size() < count) {
+        q::Session::DecodeResult result;
+        Require(s.DecodeStep(count - ids.size(), sampler, &result, &error),
+                error);
+        ids.insert(ids.end(), result.tokens.begin(), result.tokens.end());
+        if (result.stop)
+          break;
+        Require(!result.tokens.empty(), "empty reference step");
+      }
+      return ids;
+    };
+    // Each lane's reference runs alone: AR under the constraint, or its own
+    // seeded speculative lane.
+    std::array<std::vector<std::int32_t>, 2> expected;
+    for (std::size_t lane = 0; lane < expected.size(); ++lane) {
+      auto target = make(sampled ? Mode::kSpeculative : Mode::kAutoregressive,
+                         prompts[lane]);
+      expected[lane] = reference(*target, configs[lane]);
+      Require(!expected[lane].empty(), "empty reference");
+    }
+    if (sampled)
+      Require(expected[0] != expected[1], "seeded lane references coincide");
+    std::array sessions{make(Mode::kSpeculative, prompts[0]),
+                        make(Mode::kSpeculative, prompts[1])};
+    std::array samplers{sampling::SamplerState(configs[0]),
+                        sampling::SamplerState(configs[1])};
+    std::array<std::vector<std::int32_t>, 2> ids;
+    std::array<bool, 2> done{};
+    std::size_t paired = 0;
+    while (!done[0] || !done[1]) {
+      std::array<q::Session::DecodeResult, 2> results;
+      std::vector<q::Session::DecodeRequest> requests;
+      for (std::size_t lane = 0; lane < sessions.size(); ++lane)
+        if (!done[lane])
+          requests.push_back({sessions[lane].get(), count - ids[lane].size(),
+                              &samplers[lane], &results[lane]});
+      paired += requests.size() == 2;
+      Require(q::Session::DecodeBatch(requests, &error), error);
+      for (std::size_t lane = 0; lane < sessions.size(); ++lane) {
+        if (done[lane])
+          continue;
+        const auto& result = results[lane];
+        ids[lane].insert(ids[lane].end(), result.tokens.begin(),
+                         result.tokens.end());
+        Require(result.stop || !result.tokens.empty(), "empty batched step");
+        done[lane] = result.stop || ids[lane].size() >= count;
+      }
+    }
+    for (std::size_t lane = 0; lane < ids.size(); ++lane)
+      Require(ids[lane] == expected[lane] &&
+                  sessions[lane]->Statistics().drafted > 0,
+              std::string(sampled ? "seeded DFlash2 lane "
+                                  : "constrained DFlash2 lane ") +
+                  std::to_string(lane) +
+                  (sampled ? " differs from its lone lane"
+                           : " differs from its AR target"));
+    Require(paired > 0, "the lanes never decoded in one call");
+    auto& a = sessions[0];
+    a->InstallLora(nullptr);
+    Require(a->Sync(prompts[0], &error), error);
+    auto stock = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    Require(stock && stock->Sync(prompts[0], &error), error);
+    Require(q::LoraTestAccess::ChainEstimates(*a) ==
+                q::LoraTestAccess::ChainEstimates(*stock),
+            "adapted grammar drafts changed stock calibration");
+    Require(reference(*a, configs[0]) == reference(*stock, configs[0]),
+            "adapted traffic changed stock text");
+    std::cout << (sampled ? "seeded" : "constrained greedy")
+              << " DFlash2 batch of distinct lanes: " << ids[0].size() << "+"
+              << ids[1].size() << " tokens exact over " << paired
+              << " two-lane decode calls, stock replay exact\n";
+  }
+}
+
 void CheckDflash2(q::Model& m, const Selection& selected) {
   std::string error;
   const auto prefix = m.Tokenize("List the first five planets in order.");
@@ -1504,7 +1658,15 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[3]) != "-") {
       auto model = q::Model::Load(base, Options({}, argv[3]), &error);
       Require(bool(model), error);
-      CheckDflash2(*model, Select(Register(*model, files, scales)));
+      const auto generated = Select(Register(*model, files, scales));
+      CheckDflash2(*model, generated);
+      if (argc == 6) {
+        const std::filesystem::path real[] = {argv[5]};
+        const float unit[] = {1.F};
+        CheckDflash2Batches(*model, Select(Register(*model, real, unit)));
+      } else {
+        CheckDflash2Batches(*model, generated);
+      }
     }
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

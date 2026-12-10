@@ -1,13 +1,23 @@
 # Qwen4 35B-A3B quality
 
+## GGUF text LoRA, December 9, 2026
+
+On gfx1151 at upstream base `df5cd935`, the FP64 routed oracle exercised one ready decode row on all 40 adapted trunk layers with generated factors and all 26 routed layers with the SC117 P3 adapter, on both UD-Q4_K_XL and UD-Q8_K_XL. Omitting the indexed update after the fused gate/up and down launch failed layer 0 on both files. The Q4 file used native Q5_K/Q6_K down weights. The Q8 file used the paired Q8_0 gate/up kernel in wide prefill and the chunked expert path in packed decode.
+
+| Quant | Generated worst error / tolerance (F32, F16, weighted) | SC117 worst error / tolerance (F32, F16, weighted) | MTP accepted/drafted | DFlash2 accepted/drafted (stock, generated adapter) |
+| --- | --- | --- | --- | --- |
+| UD-Q4_K_XL | 0.2274, 0.9884, 0.0681 | 0.1233, 0.9953, 0.0640 | 14/20 | 18/28, 18/23 |
+| UD-Q8_K_XL | 0.2291, 0.9869, 0.0662 | 0.1225, 0.9949, 0.0748 | 13/20 | 18/28, 18/21 |
+
+With the gufo-org Qwen4 DFlash2 Q4_K_M GGUF at revision `66d7eb47`, two SC117 lanes reproduced 40 constrained greedy AR tokens and 40 seeded sampled tokens from a lone speculative lane. Stock replay agreed with a fresh session after each batch. On the unmodified upstream engine, the 11- and 28-token stock split probes changed final logits on both quants whenever either piece had eight rows or fewer. All eleven 28-token splits with both pieces at least nine rows were bit-identical.
+
 ## GGUF text LoRA, December 7, 2026
 
 Build `qwen4_35b_a3b_text_lora_test`. CTest runs it as
 `qwen4_35b_a3b.text_lora` when `QWEN4_35B_A3B_MODEL` and
 `QWEN4_35B_A3B_MTP_MODEL` (the first shard, for the built-in head) are set
 (optionally `QWEN4_35B_A3B_TEXT_LORA`). Manually, pass
-`MODEL MODEL - FIXTURE_DIR [ADAPTER]`: the `-` stands for the DFlash2 drafter
-this model lacks. The two generated adapters cover the 80 dense sites (ranks
+`MODEL MODEL DFLASH2 FIXTURE_DIR [ADAPTER]`, with the gufo-org Qwen4-35B-A3B-DFlash2 GGUF as DFLASH2, or `-` to skip that pass. The two generated adapters cover the 80 dense sites (ranks
 1, 3 and 7) and the 40 routed expert stacks (ranks 1 and 2). On gfx1151 with
 UD-Q4_K_XL and the built-in MTP head:
 

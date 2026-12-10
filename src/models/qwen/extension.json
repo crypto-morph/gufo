@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "qwen",
   "version": "0.1.0",
-  "api_version": ">= 0.3.74",
+  "api_version": ">= 0.3.84",
   "entry": "qwen_register",
   "registration_target": "gufo_qwen",
   "depends": [],

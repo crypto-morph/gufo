@@ -5655,10 +5655,10 @@ void RetokenizedAnswerMovesLaterImages() {
   }
 }
 // Stock requests meet a fixed budget as before adapter selections existed:
-// two sessions charge 69,471 bytes, and with a 4 MiB budget less a fixed
-// 4,121,420-byte reservation the five-token frontier is retained (3,413
+// two sessions charge 69,487 bytes, and with a 4 MiB budget less a fixed
+// 4,121,404-byte reservation the five-token frontier is retained (3,413
 // spare bytes, the least that keeps it), so the retry aligns to it and
-// continues from five cached tokens. The figures are 9594b1cc's with the
+// continues from five cached tokens. The figures are c9edbdc2's with the
 // pinned toolchain's ABI (64-bit Linux, libstdc++), where one more charged
 // stock byte refuses the capture. Other ABIs size the charged objects
 // differently; there the retry runs without the reservation.
@@ -5698,9 +5698,9 @@ void StockChargesMeetAFixedBudget() {
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__) && \
     _GLIBCXX_USE_CXX11_ABI && !defined(_GLIBCXX_DEBUG) &&                \
     __SIZEOF_POINTER__ == 8
-  assert(runner->ledger->Snapshot().ram_bytes == 69'487);
+  assert(runner->ledger->Snapshot().ram_bytes == 69'547);
   pressure =
-      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'404)
+      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'284)
           .Convert();
 #endif
   (void)lease->Commit({}, {}, frontier);
@@ -7221,6 +7221,44 @@ RequestLora TestSelection(std::uint8_t identity) {
   selection->identity = {identity};
   return RequestLora(selection, nullptr);
 }
+// A read-only turn can restore only its own selection, including after restart.
+void ReadOnlySelectionRestoresItsOwnPrefix() {
+  const TemporaryDirectory temp("gufo-read-only-selection");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .min_checkpoint_step_tokens = 1};
+  const auto own = TestSelection(1);
+  const std::vector<TextRunnerToken> prefix{10, 11, 12, 13, 14, 15, 16, 17, 18};
+  auto turn = prefix;
+  turn.push_back(30);
+  for (const bool restart : {false, true}) {
+    TextRunnerPool pool(std::make_shared<HeldLoraWriteRunner>(), 2, disk);
+    const auto acquire = [&](const auto& prompt, const RequestLora& lora,
+                             bool capture) {
+      return pool.Acquire(prompt, {}, {}, {}, true, 0, true, true, nullptr, {},
+                          0, capture, lora);
+    };
+    if (!restart) {
+      auto seed = acquire(prefix, own, true);
+      Prefill(seed);
+      (void)Generate(seed);
+      assert(seed.Commit().disk_queued_bytes > 0);
+    }
+    for (const auto& foreign : {RequestLora{}, TestSelection(2)}) {
+      auto miss = acquire(turn, foreign, false);
+      assert(!miss.cache_hit() && miss.cached_prompt_tokens() == 0);
+      miss.Invalidate();
+    }
+    auto hit = acquire(turn, own, false);
+    assert(hit.cached_prompt_tokens() == prefix.size() &&
+           hit.cache_disk_hit() == restart);
+    Prefill(hit);
+    (void)Generate(hit);
+    const auto committed = hit.Commit();
+    assert(committed.snapshot_bytes == 0 && committed.disk_queued_bytes == 0);
+    assert(pool.CachedPrefixTokens(turn, own.Inputs(nullptr)) == prefix.size());
+  }
+}
 // A queued disk write keeps no other selection's partition: while another
 // conversation's write is held reading, selections that nothing holds or
 // retains still leave, so ever new scales do not grow the cache's metadata.
@@ -7257,8 +7295,8 @@ void QueuedWriteKeepsNoOtherPartition() {
   std::vector<std::size_t> used;
   for (std::uint8_t scale = 1; scale <= 12; ++scale) {
     cache
-        .Acquire(other, {}, {}, true, 0, true, true, 0, nullptr, {}, 0, nullptr, true,
-                 TestSelection(scale))
+        .Acquire(other, {}, {}, true, 0, true, true, 0, nullptr, {}, 0, nullptr,
+                 true, TestSelection(scale))
         ->Invalidate();
     used.push_back(runner->ledger->Snapshot().total_bytes);
   }
@@ -7351,8 +7389,8 @@ void ForeignWriteWaitsAsAnotherConversation() {
       ComponentTextCache cache(runner, 1, 1 << 22, disk, false, 0, false);
       const auto& tokens = adapted ? prompt : other;
       auto lease =
-          cache.Acquire(tokens, {}, {}, true, 0, true, true, 0, nullptr, {}, 0, nullptr, true,
-                        adapted ? selection : RequestLora{});
+          cache.Acquire(tokens, {}, {}, true, 0, true, true, 0, nullptr, {}, 0,
+                        nullptr, true, adapted ? selection : RequestLora{});
       auto& state = dynamic_cast<TextRunnerState&>(lease->state());
       (void)runner->Prefill(state, tokens, 0, tokens.size());
       const auto entered = runner->Hold(true);
@@ -8044,6 +8082,96 @@ void SharedStateReserveCreditsContinuedFrontier() {
   assert(ledger.ChargedBytes() == 0);
   ledger.SetPromiseCap(0);
 }
+// An adapted conversation continuing its idle live frontier over half of the
+// shared state cap gets the same credit and pin as a stock one (#1673), from
+// its own selection's tree. Stock and another selection with the same tokens
+// get neither: they reserve the whole state and reclaim the frontier, as
+// another conversation would.
+void SharedStateReserveCreditsAdaptedFrontier() {
+  constexpr std::size_t kPage = mem::kPageBytes;
+  static constexpr mem::RegionShape kShape{.row_bytes = kPage / 1000,
+                                           .rows = 8000};
+  class SharedRunner final : public Runner, public ext::TextLoraCapability {
+  public:
+    mutable std::mutex mutex;
+    mutable std::map<const cache::Slot*, std::shared_ptr<mem::StateAccount>>
+        accounts;
+    ext::TextLoraCapability* TextLora() override { return this; }
+    ext::TextLoraRegistration Register(const std::string&) override {
+      return {};
+    }
+    void Install(TextRunnerState&,
+                 std::shared_ptr<const ext::TextLoraSelection>) const override {
+    }
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = Runner::Descriptor();
+      descriptor.max_context = 8000;
+      return descriptor;
+    }
+    std::unique_ptr<TextRunnerState> BindComponentState(
+        cache::Adapter& adapter, cache::Slot& slot) const override {
+      auto state = Runner::BindComponentState(adapter, slot);
+      const std::lock_guard lock(mutex);
+      auto& account = accounts[&slot];
+      if (!account) {
+        account = std::make_shared<mem::StateAccount>();
+        account->AddRegion(kShape, 1, [raw = account.get()](std::size_t rows) {
+          const auto keep = mem::RegionPageBytes(kShape, rows);
+          if (raw->mapped_bytes() > keep)
+            raw->OnUnmap(raw->mapped_bytes() - keep);
+        });
+      }
+      dynamic_cast<State&>(*state).account = account;
+      return state;
+    }
+  };
+
+  const RequestLora own = TestSelection(1), stock, other = TestSelection(2);
+  std::vector<TextRunnerToken> turn1(5000);
+  std::iota(turn1.begin(), turn1.end(), 100);
+  std::vector<TextRunnerToken> turn2 = turn1;
+  for (int i = 0; i < 1500; ++i)
+    turn2.push_back(10000 + i);
+  const std::vector<TextRunnerToken> side{777, 778};
+  auto& ledger = mem::StateLedger::Process();
+  assert(ledger.ChargedBytes() == 0 && ledger.PromiseCap() == 0);
+  ledger.SetPromiseCap(8 * kPage);
+  for (const auto* next : {&own, &stock, &other}) {
+    auto runner = std::make_shared<SharedRunner>();
+    ComponentTextCache cache(runner, 2, 0, std::nullopt, false, 0, false);
+    const auto commit = [&](const std::vector<TextRunnerToken>& tokens,
+                            const RequestLora& lora, std::size_t pages) {
+      auto claim =
+          cache.ReserveState(pages * kPage, tokens, lora.Inputs(nullptr));
+      assert(claim);
+      auto lease = cache.Acquire(tokens, {}, {}, true, 0, true, false,
+                                 tokens.size(), &claim->reservation, {}, 0,
+                                 &claim->pinned_slot, true, lora);
+      assert(lease);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, tokens, tokens);
+      assert(state.account->OnMap(pages * kPage));
+      (void)lease->Commit(tokens, {}, tokens);
+    };
+    // The other selection's tree exists, with a one-page frontier of its
+    // own beside the five-page one.
+    commit(side, other, 1);
+    commit(turn1, own, 5);
+    assert(ledger.ChargeableBytes() == 2 * kPage);
+    auto claim = cache.ReserveState(7 * kPage, turn2, next->Inputs(nullptr));
+    assert(claim);
+    const bool credited = next == &own;
+    assert(bool(claim->pinned_slot) == credited);
+    assert(claim->reservation.bytes() == (credited ? 2 : 7) * kPage);
+    auto lease = cache.Acquire(turn2, {}, {}, true, 0, true, false, 7000,
+                               &claim->reservation, {}, 0, &claim->pinned_slot,
+                               true, *next);
+    assert(lease && lease->cached_tokens() == (credited ? turn1.size() : 0));
+    lease->Invalidate();
+  }
+  assert(ledger.ChargedBytes() == 0);
+  ledger.SetPromiseCap(0);
+}
 int main() {
   TransferProviderCompatibility();
   SharedStateReclaimWaitsForDiskWrites();
@@ -8115,6 +8243,7 @@ int main() {
   UnpersistedRequestStaysOffDisk();
   UnpersistedOverRamCaptureIsRefused();
   UncapturedRequestReusesWithoutCapturing();
+  ReadOnlySelectionRestoresItsOwnPrefix();
   UncapturedRequestSkipsPromptCheckpoints();
   UncapturedRequestKeepsAnotherConversationsLiveFrontier();
   OrphansLeaveBeforeCheckpoints();
@@ -8158,4 +8287,5 @@ int main() {
   TrimmedRamBudgetIsReported();
   RamCacheOffRefusesCapturesWithinTheDiskStep();
   SharedStateReserveCreditsContinuedFrontier();
+  SharedStateReserveCreditsAdaptedFrontier();
 }

@@ -125,12 +125,6 @@ public:
   [[nodiscard]] float MtpAloneDropProbability() const noexcept override {
     return 0.3F;
   }
-  // The 80 trunk residual writers and the 40 routed expert down stacks,
-  // qualified with the built-in MTP head
-  // (tests/families/qwen/qwen4exp/text_lora_test.cpp).
-  [[nodiscard]] qwen4exp::LoraSites TextLoraSites() const noexcept override {
-    return {.mixer_out = true, .shared_down = true, .routed_down = true};
-  }
   [[nodiscard]] const qwen4exp::Dflash2PolicyTable& dflash2_policy()
       const noexcept override {
     return kDflash2Policy;
@@ -140,6 +134,12 @@ public:
   // [-0.00071, +0.00039]), NLL -0.0003 [-0.0036, +0.0030].
   [[nodiscard]] bool bf16_prefill_residual() const noexcept override {
     return true;
+  }
+  // The 80 trunk residual writers and the 40 routed expert down stacks,
+  // qualified with the built-in MTP head
+  // (tests/families/qwen/qwen4exp/text_lora_test.cpp).
+  [[nodiscard]] qwen4exp::LoraSites TextLoraSites() const noexcept override {
+    return {.mixer_out = true, .shared_down = true, .routed_down = true};
   }
 };
 
