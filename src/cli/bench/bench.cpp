@@ -170,6 +170,10 @@ int RunBench(const ext::Registry& registry, BenchCommandLine line,
   if (provider != nullptr &&
       (provider->bench_driver == nullptr || opt.lora.Requested()) &&
       provider->create != nullptr) {
+    // Adapted runs take the stock driver's built-in MTP default below.
+    if (opt.lora.Requested())
+      opt.mtp_model_path = server::DefaultMtpModelPath(
+          opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
     return run_shared(*provider);
   }
   if (opt.lora.Requested()) {

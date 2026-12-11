@@ -31,8 +31,10 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
@@ -48,6 +50,27 @@
 #include QWEN4EXP_TEST_MODEL_OPS
 #include QWEN4EXP_TEST_MODEL_TRAITS
 
+namespace {
+// When nonnegative, counts down allocations the size of a selection digest
+// (SHA-256) on this thread and fails the one it reaches zero at. Only digest
+// sizes, so the HIP runtime's own allocations are left alone.
+thread_local int fail_digest_allocation = -1;
+}  // namespace
+void* operator new(std::size_t size) {
+  if (size == 32 && fail_digest_allocation >= 0 &&
+      fail_digest_allocation-- == 0)
+    throw std::bad_alloc();
+  if (void* memory = std::malloc(size ? size : 1))
+    return memory;
+  throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept {
+  std::free(memory);
+}
+void operator delete(void* memory, std::size_t) noexcept {
+  std::free(memory);
+}
+
 namespace gufo::models::qwen4exp {
 struct LoraTestAccess {
   static auto& State(Session& session) { return *session.session_; }
@@ -58,6 +81,43 @@ struct LoraTestAccess {
     return estimates;
   }
   static auto& Executor(Model& model) { return *model.executor_; }
+  static double StockD2Rate(const Session& session) {
+    return session.d2_rate_.rate();
+  }
+  static Dflash2Rate AdaptedD2Rate(Session& session) {
+    return session.D2Rate();
+  }
+  // The context a decode cycle starting now observes.
+  static std::uint32_t CycleBase(const Session& session) {
+    return static_cast<std::uint32_t>(session.tokens_.size());
+  }
+  // An adapted greedy DFlash2 calibration that expects every draft to fail
+  // (all 14 bins), so each adapted cycle falls back to AR after its proposal.
+  static void DistrustAdaptedDrafts(Session& session) {
+    Distrust(session.D2Calibration());
+  }
+  // The same for the request's sampled calibration.
+  static void DistrustSampledDrafts(Session& session) {
+    Distrust(session.d2_cal_sampled_);
+  }
+  // Copy widths a greedy request widened and then mostly rejected.
+  static void SeedCopyState(Session& session) {
+    session.copy_rows_ = 9;
+    session.copy_streak_ = 1;
+    session.copy_trust_ = 0.25F;
+  }
+  static auto CopyState(const Session& session) {
+    return std::tuple{session.copy_rows_, session.copy_streak_,
+                      session.copy_trust_};
+  }
+  static void Distrust(Dflash2Calibration& calibration) {
+    constexpr std::array<float, 14> bins{0.05F, 0.15F,  0.25F,  0.35F, 0.45F,
+                                         0.55F, 0.65F,  0.75F,  0.85F, 0.92F,
+                                         0.96F, 0.985F, 0.995F, 0.999F};
+    for (int i = 0; i < 8192; ++i)
+      for (const float p : bins)
+        calibration.Observe(p, false);
+  }
 };
 }  // namespace gufo::models::qwen4exp
 
@@ -249,8 +309,9 @@ struct ExecutorTestAccess {
       double multiplier;
     };
     double worst_f32 = 0, worst_f16 = 0, worst_weighted = 0;
-    // decode, WMMA, tiled, prefill WMMA, prefill tiled, vector, chunked
-    std::array<unsigned, 11> taken{};
+    // decode, WMMA, tiled, prefill WMMA, prefill tiled, vector, chunked,
+    // single fused, single fallback, mid decode, short prefill WMMA, tiled
+    std::array<unsigned, 12> taken{};
     unsigned distinct_weights = 0, permuted = 0, repeated = 0, layers = 0;
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       const auto& l = exec.model_->layers()[il];
@@ -289,7 +350,7 @@ struct ExecutorTestAccess {
                             l.ffn_up_exps.type == l.ffn_gate_exps.type;
         ++taken[route == kSingle ? (exec.FusedDownInput(l) && !half ? 7 : 8)
                 : route == kMidDecode    ? 9
-                : route == kShortPrefill ? 10
+                : route == kShortPrefill ? (half ? 10 : 11)
                 : route == kDecode       ? 0
                 : route == kMatrix       ? (half ? 1 : 2)
                 : route == kPrefill      ? (half ? 3 : 4)
@@ -405,8 +466,9 @@ struct ExecutorTestAccess {
               << ", packed vector " << taken[5] << ", packed chunked "
               << taken[6] << ", single fused " << taken[7]
               << ", single fallback " << taken[8] << ", mid decode " << taken[9]
-              << ", short prefill " << taken[10] << "; FP32 worst=" << worst_f32
-              << " FP16 worst=" << worst_f16
+              << ", short prefill WMMA " << taken[10]
+              << ", short prefill tiled " << taken[11]
+              << "; FP32 worst=" << worst_f32 << " FP16 worst=" << worst_f16
               << " weighted worst=" << worst_weighted << " limit=1\n";
   }
 };
@@ -479,7 +541,7 @@ std::unique_ptr<hip::DeviceLoraPlan> DensePlan(
     q::Model& model, std::span<const Site> sites,
     std::span<const Adapter> adapters) {
   std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
-  hip::DeviceLoraPlan::Install(plan, retired, &model,
+  hip::DeviceLoraPlan::Install(plan, retired, model.LoraModel(),
                                model.config().num_layers * Exec::kLoraSlots,
                                Select(adapters));
   auto dense = std::make_unique<hip::DeviceLoraPlan>();
@@ -521,7 +583,7 @@ void CheckRoutedOracle(q::Model& model, std::span<const Adapter> adapters) {
               : double(a.scale) * a.registration.alpha / rank));
   }
   std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
-  hip::DeviceLoraPlan::Install(plan, retired, &model,
+  hip::DeviceLoraPlan::Install(plan, retired, model.LoraModel(),
                                model.config().num_layers * Exec::kLoraSlots,
                                std::move(selection));
   q::rocm::ExecutorTestAccess::CheckRoutedRoutes(
@@ -534,8 +596,9 @@ void CheckRoutedOracle(q::Model& model, std::span<const Adapter> adapters) {
 void CheckInactiveSlot(q::Model& model, std::span<const Adapter> adapters) {
   const auto& c = model.config();
   std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
-  hip::DeviceLoraPlan::Install(
-      plan, retired, &model, c.num_layers * Exec::kLoraSlots, Select(adapters));
+  hip::DeviceLoraPlan::Install(plan, retired, model.LoraModel(),
+                               c.num_layers * Exec::kLoraSlots,
+                               Select(adapters));
   const auto site = Exec::LoraSite(0, Exec::kLoraRoutedDown);
   const std::array<int, 2> experts{-1, 17};
   Generator gen(6113);
@@ -639,9 +702,10 @@ std::vector<std::int32_t> Greedy(q::Session& session, std::size_t count,
 // Greedy steps on both sessions in turn: each step must commit the same
 // tokens, draft and accept as many and leave byte-equal logits.
 void Lockstep(q::Session& a, q::Session& b, std::size_t count,
-              std::string& error, const std::string& what) {
+              std::string& error, const std::string& what,
+              float temperature = 0) {
   sampling::SamplingConfig config;
-  config.temperature = 0;
+  config.temperature = temperature;
   config.seed = 31;
   sampling::SamplerState sa(config), sb(config);
   for (std::size_t done = 0; done < count;) {
@@ -1023,6 +1087,36 @@ void CheckSelectionIsolation(q::Model& m, const Selection& selected) {
                "equivalent\n";
 }
 
+// A switch that fails at a digest allocation leaves the session as it was.
+// The retry that succeeds drops the old selection's frontier.
+void CheckFailedSwitch(q::Model& m, const Selection& selected) {
+  std::string error;
+  const Selection other = std::make_shared<const ext::TextLoraSelection>(
+      selected->begin(), selected->begin() + 1);
+  auto slot = m.CreateSession(Mode::kAutoregressive, 2048, &error);
+  Require(bool(slot), error);
+  slot->InstallLora(selected);
+  Require(slot->Sync(m.Tokenize("Describe a quiet harbour at dawn."), &error),
+          error);
+  int failed = 0;
+  for (;; ++failed) {
+    fail_digest_allocation = failed;
+    try {
+      slot->InstallLora(other);
+      fail_digest_allocation = -1;
+      break;
+    } catch (const std::bad_alloc&) {
+      fail_digest_allocation = -1;
+    }
+    Require(slot->IsValid(), "a failed switch dropped the frontier");
+  }
+  Require(failed > 0 && !slot->IsValid(),
+          "a retried switch kept the old selection's frontier");
+  std::cout << failed
+            << " failed switch allocation(s) kept the frontier; the "
+               "retry dropped it\n";
+}
+
 // A peer decoding inside an adapted prompt pass's layer yield, and the
 // prompt pass itself, equal their isolated runs, both ways round.
 void CheckYieldPeer(q::Model& m, const Selection& selected) {
@@ -1199,7 +1293,9 @@ void PoisonMiddleLane(const float* logits, std::uint32_t* flags,
 }
 
 // Stock and two adapters on one executor: each lane matches its own lone
-// session while the others interleave prefill and decode steps. A packed
+// session while the others interleave prefill and decode steps. The lanes
+// prefill in two pieces of at most eight rows and the lone sessions in one,
+// so each selection's prompt is also split-invariant there. A packed
 // pass runs only the lanes whose selection matches its first; the others
 // fail untouched and continue exactly. An explicitly zero-scaled selection
 // keeps stock's greedy tokens (requests drop zero scales before the engine).
@@ -1219,13 +1315,11 @@ void CheckMixedSelections(q::Model& m, std::span<const Adapter> adapters) {
   std::array<std::unique_ptr<q::Session>, 3> alone, lanes;
   std::array<std::vector<std::int32_t>, 3> expected, ids;
   std::array<std::vector<float>, 3> prefill;
-  // Lone sessions take the lanes' prefill split: UD-Q8_K_XL's stock prompt
-  // arithmetic differs for pieces of up to eight rows.
   const std::array splits{prompt.size() / 2, prompt.size()};
+  Require(prompt.size() <= 16, "the lanes' prefill pieces exceed eight rows");
   for (std::size_t i = 0; i < 3; ++i) {
     alone[i] = make(selections[i]);
-    for (const auto n : splits)
-      Require(alone[i]->Sync(std::span(prompt).first(n), &error), error);
+    Require(alone[i]->Sync(prompt, &error), error);
     prefill[i].assign(alone[i]->Logits().begin(), alone[i]->Logits().end());
     expected[i] = Greedy(*alone[i], kTokens, error);
     lanes[i] = make(selections[i]);
@@ -1392,6 +1486,85 @@ void CheckDraftLanes(q::Model& m, const Selection& selected, bool cancel,
                "drafted and accepted per step, logits)\n";
 }
 
+// Without a drafter, a greedy constrained session verifies the grammar's
+// forced tokens in one pass (#1855, Session::AppendForcedSpan). Under an
+// adapter those rows take the session's plan: tokens and logprobs equal
+// one-token steps and differ from stock, and the slot's stock reply after
+// adapted traffic equals a fresh session's.
+void CheckForcedSpan(q::Model& m, const Selection& selected) {
+  std::string error;
+  const auto prompt =
+      m.Tokenize("Describe the fourth planet as a JSON object.");
+  auto constraint = std::make_shared<sampling::TokenConstraint>();
+  constraint->grammar = sampling::JsonConstraint::Compile(json::parse(R"({
+            "type":"object", "additionalProperties":false,
+            "required":["planet","moons","rings"],
+            "properties":{
+              "planet":{"enum":["Mercury","Venus","Earth","Mars"]},
+              "moons":{"enum":[0,1,2]}, "rings":{"type":"boolean"}
+            }})"),
+                                                          true);
+  const auto& tokenizer = m.tokenizer();
+  constraint->vocabulary = std::make_shared<sampling::ConstraintVocabulary>(
+      tokenizer.GetVocabSize(), [&](std::uint32_t id) {
+        return sampling::ConstraintVocabulary::Piece{
+            tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
+      });
+  sampling::SamplingConfig config;
+  config.temperature = 0;
+  config.logprobs = 0;
+  config.constraint = constraint;
+  struct Reply {
+    std::vector<std::int32_t> ids;
+    std::vector<float> logprobs;
+    std::size_t widest{0};
+  };
+  constexpr std::size_t count = 48;
+  const auto decode = [&](q::Session& s, std::size_t budget) {
+    Require(s.Sync(prompt, &error), error);
+    sampling::SamplerState sampler(config);
+    Reply reply;
+    while (reply.ids.size() < count) {
+      q::Session::DecodeResult step;
+      Require(s.DecodeStep(std::min(budget, count - reply.ids.size()), sampler,
+                           &step, &error),
+              error);
+      Require(step.logprobs.size() == step.tokens.size(),
+              "forced span logprobs");
+      reply.widest = std::max(reply.widest, step.tokens.size());
+      reply.ids.insert(reply.ids.end(), step.tokens.begin(), step.tokens.end());
+      for (const auto& row : step.logprobs)
+        reply.logprobs.push_back(row.selected.logprob);
+      if (step.stop)
+        break;
+    }
+    return reply;
+  };
+  const auto fresh = [&](const Selection& selection) {
+    auto s = m.CreateSession(Mode::kAutoregressive, 2048, &error);
+    Require(bool(s), error);
+    s->InstallLora(selection);
+    return s;
+  };
+  const auto stock = decode(*fresh(nullptr), count);
+  auto slot = fresh(selected);
+  const auto spanned = decode(*slot, count);
+  const auto stepped = decode(*fresh(selected), 1);
+  Require(spanned.widest > 1 && stepped.widest == 1,
+          "the adapted reply verified no forced tokens in one pass");
+  Require(spanned.ids == stepped.ids && spanned.logprobs == stepped.logprobs,
+          "adapted forced span rows differ from one-token steps");
+  Require(spanned.ids != stock.ids || spanned.logprobs != stock.logprobs,
+          "adapted forced span rows equal stock");
+  slot->InstallLora(nullptr);
+  const auto replay = decode(*slot, count);
+  Require(replay.ids == stock.ids && replay.logprobs == stock.logprobs,
+          "adapted forced spans changed the slot's stock reply");
+  std::cout << "drafterless forced spans: adapted " << spanned.ids.size()
+            << " tokens in steps of up to " << spanned.widest
+            << ", equal to one-token steps; stock replay exact\n";
+}
+
 // Greedy verification follows the constrained AR target. Two lanes with
 // distinct prompts and seeds share each DFlash2 pass, and a seeded lane must
 // draw the tokens it draws alone. A sampled lane's drafts decide its text, so
@@ -1555,6 +1728,95 @@ void CheckDflash2(q::Model& m, const Selection& selected) {
     Lockstep(*used, *fresh, 32, error,
              "adapted DFlash2 history changed a stock request");
   }
+  {
+    // Adapted cycles, including AR fallbacks after a DFlash2 proposal (#1836),
+    // feed only the adapted long-run rate. An adapted calibration that
+    // expects every draft to fail makes each cycle such a fallback.
+    auto session = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    Require(bool(session), error);
+    session->InstallLora(selected);
+    Require(session->Sync(prefix, &error), error);
+    q::LoraTestAccess::DistrustAdaptedDrafts(*session);
+    const double stock = q::LoraTestAccess::StockD2Rate(*session);
+    sampling::SamplingConfig config;
+    config.temperature = 0;
+    config.seed = 31;
+    sampling::SamplerState sampler(config);
+    std::size_t done = 0, fallbacks = 0;
+    while (done < 64) {
+      const auto cycles = session->Statistics().cycles;
+      // A fallback observes one emitted token and no verified draft.
+      auto expected = q::LoraTestAccess::AdaptedD2Rate(*session);
+      expected.Observe(1, 0, q::LoraTestAccess::CycleBase(*session));
+      q::Session::DecodeResult step;
+      // Every step leaves room for a proposal.
+      Require(session->DecodeStep(8, sampler, &step, &error, false), error);
+      Require(!step.tokens.empty(), "empty decode step");
+      if (session->Statistics().cycles == cycles) {
+        ++fallbacks;
+        Require(q::LoraTestAccess::AdaptedD2Rate(*session).rate() ==
+                    expected.rate(),
+                "adapted AR fallback did not update the adapted rate");
+      }
+      done += step.tokens.size();
+    }
+    Require(fallbacks > 0, "adapted DFlash2 traffic ran no AR fallback cycle");
+    Require(q::LoraTestAccess::StockD2Rate(*session) == stock,
+            "adapted DFlash2 cycles changed the stock long-run rate");
+    std::cout << fallbacks
+              << " adapted AR fallback cycles in 64 tokens, each updating the "
+                 "adapted rate; stock DFlash2 rate unchanged\n";
+  }
+  {
+    // One selection's DFlash2 history, here one that distrusts every draft,
+    // leaves another's widths on a reused slot as on a fresh one.
+    auto half = std::make_shared<ext::TextLoraSelection>(*selected);
+    for (auto& term : *half) {
+      term.scale *= 0.5F;
+      for (auto& multiplier : term.multipliers)
+        multiplier *= 0.5F;
+    }
+    auto used = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    auto fresh = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    Require(used && fresh, error);
+    used->InstallLora(selected);
+    Require(used->Sync(prefix, &error), error);
+    q::LoraTestAccess::DistrustAdaptedDrafts(*used);
+    for (auto* session : {used.get(), fresh.get()}) {
+      session->InstallLora(half);
+      Require(session->Sync(prefix, &error), error);
+    }
+    Lockstep(*used, *fresh, 32, error,
+             "one selection's DFlash2 history changed another's widths");
+    std::cout << "half-scale DFlash2 after full-scale history in lockstep "
+                 "with a fresh slot\n";
+    // A snapshot restore skips Sync. What the request learned under the
+    // previous selection, here copy widths and sampled widths that distrust
+    // every draft, still does not reach the restored one.
+    auto donor = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    auto restored = m.CreateSession(Mode::kSpeculative, 2048, &error);
+    Require(donor && restored, error);
+    donor->InstallLora(half);
+    Require(donor->Sync(prefix, &error), error);
+    const auto snapshot = donor->SaveSnapshot(&error);
+    Require(bool(snapshot), error);
+    used->InstallLora(selected);
+    Require(used->Sync(prefix, &error), error);
+    q::LoraTestAccess::DistrustSampledDrafts(*used);
+    q::LoraTestAccess::SeedCopyState(*used);
+    for (auto* session : {used.get(), restored.get()}) {
+      session->InstallLora(half);
+      Require(session->RestoreSnapshot(*snapshot, &error), error);
+    }
+    Require(q::LoraTestAccess::CopyState(*used) ==
+                q::LoraTestAccess::CopyState(*restored),
+            "one selection's copy widths reached a restored selection");
+    Lockstep(*used, *restored, 32, error,
+             "one selection's sampled widths reached a restored selection",
+             0.7F);
+    std::cout << "sampled DFlash2 after a restored selection switch in "
+                 "lockstep with a fresh slot\n";
+  }
   CheckWide(m, selected, prefix);
   CheckDraftLanes(m, selected, false);
   CheckDraftLanes(m, selected, true);
@@ -1644,6 +1906,7 @@ int main(int argc, char** argv) {
       const auto selection = Select(adapters);
       CheckReplay(*model, selection);
       CheckSelectionIsolation(*model, selection);
+      CheckFailedSwitch(*model, selection);
       CheckForcedFailure(*model, selection);
       CheckYieldPeer(*model, selection);
       CheckGraphWarmup(*model, selection);
@@ -1654,6 +1917,12 @@ int main(int argc, char** argv) {
         CheckDraftLanes(*model, selection, false, true);
         CheckDraftLanes(*model, selection, true, true);
       }
+    }
+    {
+      // Served without a drafter (--speculative off).
+      auto model = q::Model::Load(base, Options({}, {}), &error);
+      Require(bool(model), error);
+      CheckForcedSpan(*model, Select(Register(*model, files, scales)));
     }
     if (std::string_view(argv[3]) != "-") {
       auto model = q::Model::Load(base, Options({}, argv[3]), &error);

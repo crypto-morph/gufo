@@ -163,6 +163,7 @@ struct In {
 }  // namespace
 
 struct Engine::Impl {
+  ::gufo::hip::DeviceLoraModel lora_model;
   Engine* eng = nullptr;
   const Inkling2Config* cfg = nullptr;
   const Inkling2Weights* w = nullptr;
@@ -2845,6 +2846,12 @@ bool Session::SameSelection(const Session& other) const {
                                                  other.lora_.get());
 }
 
+std::span<const std::uint8_t> Session::selection_identity() const {
+  if (!lora_)
+    return {};
+  return lora_->identity;
+}
+
 const std::vector<float>& Session::logits() const {
   if (logits_stale_) {
     // The step that left them synchronized its stream.
@@ -2911,12 +2918,13 @@ ext::TextLoraRegistration Engine::RegisterLora(const std::string& path) {
   }
   sites.push_back({"token_embd.weight", kEmbeddingSite,
                    lora::TextLayout::Embedding, c.n_vocab, c.n_embd});
-  auto registration = ::gufo::hip::RegisterDeviceLora(
-      this, path,
+  return ::gufo::hip::RegisterDeviceLora(
+      impl_->lora_model, path,
       reader_->GetMetadataString("general.architecture").value_or(""), sites);
-  if (!active_leases_)
-    active_leases_ = std::make_shared<const ext::TextLoraSelection>();
-  return registration;
+}
+
+const ::gufo::hip::DeviceLoraModel& Engine::lora_model() const {
+  return impl_->lora_model;
 }
 
 bool Engine::InstallLora(
@@ -2925,8 +2933,11 @@ bool Engine::InstallLora(
   if (!selection && !session.lora_)
     return false;
   const bool changed = ::gufo::hip::DeviceLoraPlan::Install(
-      session.lora_, session.retired_lora_, this, kEmbeddingSite + 1,
-      std::move(selection));
+      session.lora_, session.retired_lora_, impl_->lora_model,
+      kEmbeddingSite + 1, std::move(selection));
+  // Rows verified under the old selection must not commit under the new one.
+  if (changed)
+    session.verify_rows_ = 0;
   // The alias identifies this batch selection while its owner counts leases.
   if (session.lora_)
     session.active_lease_ = {active_leases_, session.lora_->selection.get()};
@@ -3112,6 +3123,7 @@ void Engine::Reset(Session& s) {
       Check(hipMemset(sl.conv, 0, kConvChannels * 3 * 4), "conv reset");
   }
   s.pos_ = 0;
+  s.verify_rows_ = 0;
   s.logits_.clear();
   s.logits_stale_ = false;
   s.draft_.valid = 0;

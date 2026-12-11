@@ -134,7 +134,8 @@ std::vector<double> Reference(unsigned site, const std::vector<float>& x,
 }
 void Oracle(Engine& engine, std::span<const Adapter> files) {
   std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
-  hip::DeviceLoraPlan::Install(plan, retired, &engine, 49, Select(files));
+  hip::DeviceLoraPlan::Install(plan, retired, engine.lora_model(), 49,
+                               Select(files));
   const std::array<int, 2> tokens{199317, 283};
   DeviceBuffer<int> ids{std::span<const int>(kExperts)},
       compact{std::span<const int>(kCompact)},
@@ -266,7 +267,8 @@ void Oracle(Engine& engine, std::span<const Adapter> files) {
 // valid slot beside it still takes its update.
 void InactiveSlot(Engine& engine, std::span<const Adapter> files) {
   std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
-  hip::DeviceLoraPlan::Install(plan, retired, &engine, 49, Select(files));
+  hip::DeviceLoraPlan::Install(plan, retired, engine.lora_model(), 49,
+                               Select(files));
   const std::array<int, 2> experts{-1, 7};
   std::vector<float> x(2 * 1152), y(2 * kHidden);
   for (std::size_t i = 0; i < x.size(); ++i)
@@ -374,6 +376,27 @@ void Sessions(Engine& engine, Selection active, const Adapter& embed,
             "healthy continuation changed");
     }
   }
+  // Rows verified under one selection never commit after a switch or Reset.
+  for (bool reset : {false, true}) {
+    engine.Reset(*second);
+    engine.InstallLora(*second, active);
+    engine.Forward(*second, prompt);
+    std::span<const float> rows;
+    engine.Verify(*second, std::array<std::int32_t, 2>{23, 71}, &rows);
+    if (reset)
+      engine.Reset(*second);
+    else
+      engine.InstallLora(*second, nullptr);
+    bool committed = true;
+    try {
+      engine.CommitVerify(*second, 1, {});
+    } catch (const std::runtime_error&) {
+      committed = false;
+    }
+    Check(!committed, reset ? "verification committed after Reset"
+                            : "adapted verification committed as stock");
+  }
+  engine.InstallLora(*second, active);
   auto modified = std::make_shared<ext::TextLoraSelection>(*active);
   modified->front().multipliers.front() *= 2;
   engine.InstallLora(*slot, modified);
@@ -773,7 +796,8 @@ int main(int argc, char** argv) try {
   for (const auto width : {4ULL, 5ULL, 1ULL << 32}) {
     bad_sites[0].inputs = width;
     try {
-      (void)hip::RegisterDeviceLora(nullptr, bad.string(), "test", bad_sites);
+      (void)hip::RegisterDeviceLora(hip::DeviceLoraModel{}, bad.string(),
+                                    "test", bad_sites);
       throw std::runtime_error("unsupported factor shape accepted");
     } catch (const std::invalid_argument& e) {
       Check(std::string_view(e.what()).find(width == 4 ? "packed A"

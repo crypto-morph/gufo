@@ -294,9 +294,10 @@ int RunPrompt(const ext::Registry& registry, TextCommandLine line,
     return 1;
   }
   // A checkpoint with its own MTP block drafts from itself, as under
-  // `gufo serve`.
-  opt.mtp_model_path = server::DefaultMtpModelPath(
-      opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
+  // `gufo serve`. Adapted requests on the runner take the same default.
+  if (!shared || opt.lora.Requested())
+    opt.mtp_model_path = server::DefaultMtpModelPath(
+        opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
   if (!PrepareForProvider(provider_options, *provider, !shared, &opt)) {
     PrintModelLoadTime(model_load_start, false);
     return 2;
@@ -377,9 +378,10 @@ int RunChat(const ext::Registry& registry, TextCommandLine line,
     return 1;
   }
   // A checkpoint with its own MTP block drafts from itself, as under
-  // `gufo serve`.
-  opt.mtp_model_path = server::DefaultMtpModelPath(
-      opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
+  // `gufo serve`. Adapted requests on the runner take the same default.
+  if (!shared || opt.lora.Requested())
+    opt.mtp_model_path = server::DefaultMtpModelPath(
+        opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
   if (!PrepareForProvider(provider_options, *provider, !shared, &opt)) {
     PrintModelLoadTime(model_load_start, false);
     return 2;

@@ -29,6 +29,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/runtime/hip/lora_leases.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -181,6 +182,9 @@ public:
   /// Uploads a GGUF adapter declaring only the supported trunk sites.
   /// Throws std::invalid_argument for an unsupported model or adapter.
   ext::TextLoraRegistration RegisterLora(const std::string& path);
+  [[nodiscard]] const hip::DeviceLoraModel& LoraModel() const noexcept {
+    return lora_model_;
+  }
   /// Worst-case private device state, including the configured rollback cap.
   [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
                                          std::uint32_t context) const;
@@ -229,6 +233,31 @@ private:
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// MTP: the draft table's on-demand extension groups
+  /// (ModelTraits::DraftExtension) by token ID: the bit of the group holding
+  /// it, and the bits of the groups it triggers.
+  std::vector<std::uint16_t> draft_extension_group_;
+  std::vector<std::uint16_t> draft_extension_widens_;
+  /// DraftVocab's view of the groups.
+  struct DraftExtensionSet {
+    const std::vector<std::uint16_t>* group;
+    const std::vector<std::uint16_t>* widens;
+    [[nodiscard]] std::uint32_t Group(std::int32_t id) const noexcept {
+      return At(*group, id);
+    }
+    [[nodiscard]] std::uint32_t Widens(std::int32_t id) const noexcept {
+      return At(*widens, id);
+    }
+    [[nodiscard]] static std::uint32_t At(
+        const std::vector<std::uint16_t>& bits, std::int32_t id) noexcept {
+      return id >= 0 && static_cast<std::size_t>(id) < bits.size()
+                 ? bits[static_cast<std::size_t>(id)]
+                 : 0;
+    }
+  };
+  [[nodiscard]] DraftExtensionSet draft_extension() const noexcept {
+    return {&draft_extension_group_, &draft_extension_widens_};
+  }
   /// Leading output rows the draft head scores (ModelTraits::DraftVocabPrefix).
   std::uint32_t draft_prefix_;
   /// DFlash2: those special tokens, and whether the drafter has the draft
@@ -239,8 +268,9 @@ private:
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
   /// Loaded without custom stages or a custom weight source.
   bool builtin_traversal_{false};
+  hip::DeviceLoraModel lora_model_;
   /// Draft widths of batched cycles whose target applies request adapters.
-  MtpBatchController adapted_batch_policy_;
+  hip::SelectionFeedback<MtpBatchController> adapted_batch_policy_;
 
   friend class Session;
   friend class ContinuationAdapter;
@@ -464,6 +494,11 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// A greedy drafterless step: verifies the grammar's forced tokens after
+  /// the anchor, at most `cap` rows in all.
+  void AppendForcedSpan(PendingDecode& pending,
+                        const sampling::SamplerState& sampler, bool stop_at_eos,
+                        std::size_t cap);
   /// Appends lossless grammar-implied literal tokens within `grammar_cap`.
   bool AppendGrammarDraft(PendingDecode& pending,
                           const sampling::SamplerState& sampler,
@@ -474,19 +509,21 @@ private:
                                           std::size_t available);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
+  /// Digest of the installed adapter selection, empty for stock. Snapshots
+  /// carry it and restore only under the same selection.
+  [[nodiscard]] std::span<const std::uint8_t> LoraIdentity() const noexcept;
   /// The batched draft policy of this session's target (stock or adapted).
-  [[nodiscard]] MtpBatchController& BatchPolicy() const noexcept;
+  /// Shared by the model's sessions, so decode calls on one model are
+  /// serialized, as for the stock policy.
+  [[nodiscard]] MtpBatchController& BatchPolicy() const;
   /// The greedy DFlash2 calibration and long-run rate of this session's
   /// target.
-  [[nodiscard]] Dflash2Calibration& D2Calibration() noexcept;
-  [[nodiscard]] Dflash2Calibration& D2ChainCalibration() noexcept;
-  [[nodiscard]] Dflash2Rate& D2Rate() noexcept;
+  [[nodiscard]] Dflash2Calibration& D2Calibration();
+  [[nodiscard]] Dflash2Calibration& D2ChainCalibration();
+  [[nodiscard]] Dflash2Rate& D2Rate();
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
-  /// Digest of the installed adapter selection, empty for stock. Snapshots
-  /// carry it and restore only under the same selection.
-  std::vector<std::uint8_t> lora_identity_;
   std::vector<std::int32_t> tokens_;
   std::vector<float> logits_;
   std::int32_t draft_token_{0};
@@ -530,6 +567,8 @@ private:
   speculative::DraftVocab draft_vocab_;
   bool draft_vocab_stale_{false};
   std::vector<std::int32_t> draft_added_;
+  /// Table slots the draft extension duplicates (SyncDraftVocab).
+  std::vector<std::uint32_t> draft_covered_;
   /// After the token history is replaced: the table restarts from it.
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.
@@ -555,12 +594,17 @@ private:
   /// string, picking a value): observed over / estimated survivals, recent
   /// cycles weighing most, since such guesses succeed or fail by context.
   Dflash2ChainRatio d2_free_{}, d2_free_sampled_{};
-  /// Greedy DFlash2 acceptance and long-run rate under adapters, so a stock
-  /// request's widths never depend on adapted history (d2_cal_ and d2_rate_
-  /// are the stock ones).
-  Dflash2Calibration d2_cal_adapted_{model_->traits().dflash2_policy(), false};
-  Dflash2Calibration d2_chain_cal_adapted_{Dflash2ChainPrior()};
-  Dflash2Rate d2_rate_adapted_{d2_costs_};
+  /// Greedy DFlash2 acceptance, chain calibration and long-run rate under
+  /// one adapter selection, so a request's widths never depend on another
+  /// selection's history, stock included (d2_cal_ and d2_rate_ are the stock
+  /// ones).
+  struct D2Estimates {
+    Dflash2Calibration cal, chain_cal;
+    Dflash2Rate rate;
+  };
+  hip::SelectionFeedback<D2Estimates> d2_adapted_{D2Estimates{
+      Dflash2Calibration{model_->traits().dflash2_policy(), false},
+      Dflash2Calibration{Dflash2ChainPrior()}, Dflash2Rate{d2_costs_}}};
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
     d2_cal_sampled_ =

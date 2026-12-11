@@ -497,7 +497,8 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
           *error_msg = "expected one GGUF file (invalid or split declaration)";
         return false;
       }
-      // Only an accepted file consumes the shared allowance.
+      // Only an accepted header consumes the shared allowance, including
+      // when a split sibling fails to open afterwards.
       if (options.descriptor_allowance)
         *options.descriptor_allowance -= header.descriptor_bytes;
       return true;

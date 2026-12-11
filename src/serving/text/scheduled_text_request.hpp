@@ -138,6 +138,8 @@ struct ScheduledRequest {
   std::size_t last_decode_progress_tokens{0};
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
+  // The scheduler's prefilled token count when it was admitted (aging).
+  std::size_t prefill_mark{0};
   bool decode_due{false};
   bool decode_waits_for_capture{false};
   bool counted_active_lora{false};

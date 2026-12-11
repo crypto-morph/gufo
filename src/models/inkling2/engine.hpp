@@ -24,8 +24,9 @@
 #include <vector>
 
 namespace gufo::hip {
+class DeviceLoraModel;
 struct DeviceLoraPlan;
-}
+}  // namespace gufo::hip
 namespace gufo::mem {
 class Region;
 class SessionState;
@@ -116,6 +117,9 @@ public:
     return logits_stale_ || !logits_.empty();
   }
   [[nodiscard]] bool SameSelection(const Session& other) const;
+  /// The installed selection's digest (DeviceLoraPlan::identity); empty
+  /// without a selection.
+  [[nodiscard]] std::span<const std::uint8_t> selection_identity() const;
   [[nodiscard]] bool adapted() const { return lora_ != nullptr; }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
   /// Charges the global-attention K/V pages (mem::SessionState); null when
@@ -183,8 +187,11 @@ public:
   [[nodiscard]] bool HasActiveLora() const {
     return active_leases_.use_count() > 1;
   }
+  /// A changed selection drops an uncommitted verification; the caller
+  /// resets a populated session.
   bool InstallLora(Session&,
                    std::shared_ptr<const ext::TextLoraSelection>) const;
+  [[nodiscard]] const ::gufo::hip::DeviceLoraModel& lora_model() const;
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
@@ -421,7 +428,9 @@ private:
   void CalibrateDecodePrefetch();
   struct Impl;
   std::unique_ptr<Impl> impl_;
-  std::shared_ptr<const ext::TextLoraSelection> active_leases_;
+  // Owns the count of sessions with an installed selection.
+  std::shared_ptr<const ext::TextLoraSelection> active_leases_ =
+      std::make_shared<const ext::TextLoraSelection>();
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
   std::size_t weight_bytes_ = 0;

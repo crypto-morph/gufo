@@ -55,7 +55,7 @@ ext::TextLoraRegistration RegisterQwenLora(const QwenGpuModel& model,
   static constexpr std::string_view unsupported[] = {
       "prism.hadamard.version", "prism.hadamard.gdn_v_grouped"};
   return RegisterDeviceLora(
-      &model, path,
+      model.LoraModel(), path,
       model.Reader().GetMetadataString("general.architecture").value_or(""),
       sites, unsupported);
 }
@@ -65,8 +65,8 @@ bool QwenGpuExecutor::InstallLora(
   if (!lora_ && !selection)
     return false;
   const bool changed = DeviceLoraPlan::Install(
-      lora_, retired_lora_, model_.get(), 2 * model_->GetConfig().num_layers,
-      std::move(selection));
+      lora_, retired_lora_, model_->LoraModel(),
+      2 * model_->GetConfig().num_layers, std::move(selection));
   forward_token_ = lora_ ? &ForwardTokenImpl<true> : &ForwardTokenImpl<false>;
   stock_batch_model_ = lora_ ? nullptr : model_.get();
   return changed;

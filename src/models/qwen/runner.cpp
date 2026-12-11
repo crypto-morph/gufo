@@ -209,7 +209,8 @@ public:
                       models::qwen::ContinuationAdapter& adapter,
                       cache::Slot& slot,
                       speculative::SpeculativeOptions options)
-      : model_(std::move(model)),
+      : reset_selection(adapter.GetFrontier(slot).reset_selection),
+        model_(std::move(model)),
         executor_(&adapter.GetExecutor(slot)),
         draft_backend_(adapter.GetDraftBackend(slot)),
         adapter_(&adapter),
@@ -238,6 +239,8 @@ public:
   }
 
   std::shared_ptr<const int> active_lease;
+  // The slot's pending reset (ContinuationFrontier::reset_selection).
+  bool& reset_selection;
 
   class PrefillScope {
   public:
@@ -297,6 +300,11 @@ public:
 
   [[nodiscard]] bool HasDecodeFrontier() const {
     return adapter_->HasDecodeFrontier(*slot_);
+  }
+  // Whether the slot holds rows or a frontier, including rows an unfinished
+  // prefill wrote through an earlier wrapper of the same slot.
+  [[nodiscard]] bool Populated() const {
+    return position_ || frontier_ || adapter_->CommittedPosition(*slot_);
   }
 
   [[nodiscard]] bool speculative() const noexcept {
@@ -740,7 +748,8 @@ public:
   }
   TextLoraCapability* TextLora() override { return this; }
   TextLoraRegistration Register(const std::string& path) override {
-    auto registration = factors_.Track(hip::RegisterQwenLora(*model_, path));
+    auto registration =
+        factors_.Track([&] { return hip::RegisterQwenLora(*model_, path); });
     leases_.Get();
     return registration;
   }
@@ -752,9 +761,11 @@ public:
         bound.active_lease, std::move(selection), [&](auto next) {
           return bound.executor().InstallLora(std::move(next));
         });
-    if (changed && (bound.position() || bound.frontier()) &&
+    bound.reset_selection |= changed;
+    if (bound.reset_selection && bound.Populated() &&
         !bound.ResetContinuation())
       throw std::runtime_error("Qwen cannot reset changed selection");
+    bound.reset_selection = false;
   }
   void ReconcileComponentState(TextRunnerState& state,
                                std::size_t position) const override {

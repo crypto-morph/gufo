@@ -128,6 +128,9 @@ public:
     return weight_regions_.size();
   }
   [[nodiscard]] std::size_t GetResidentBytes() const noexcept;
+  [[nodiscard]] const DeviceLoraModel& LoraModel() const noexcept {
+    return lora_model_;
+  }
 
 private:
   // Keep the mapped GGUF storage alive until every registered region is
@@ -137,6 +140,7 @@ private:
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
+  DeviceLoraModel lora_model_;
 };
 
 class QwenGpuSnapshot final {

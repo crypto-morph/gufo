@@ -6,11 +6,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 #include "gufo/ext/speculative_verifier.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
@@ -118,6 +123,147 @@ void CheckRegistration(const Model& model, const std::filesystem::path& path,
   Require(resident() == baseline, "partial registration still charged");
 }
 
+// A model loaded at the address of an unloaded one refuses the factors
+// registered on its predecessor.
+void CheckReloadIdentity(const std::filesystem::path& dir) {
+  const auto path = dir / "reload.gguf";
+  auto metadata = test_fixture::TextLoraMetadata("test");
+  metadata.AddMetadataFloat32("adapter.lora.alpha", 1.0F);
+  const FactorFixture factors[] = {{"a.weight.lora_a", {4, 1}},
+                                   {"a.weight.lora_b", {1, 4}}};
+  test_fixture::WriteTextLora(path, std::move(metadata), factors, 31);
+  const lora::TextSite sites[] = {
+      {"a.weight", 0, lora::TextLayout::Dense, 4, 4}};
+  std::optional<hip::DeviceLoraModel> model(std::in_place);
+  const auto registration =
+      hip::RegisterDeviceLora(*model, path.string(), "test", sites);
+  const void* address = &*model;
+  model.emplace();
+  Require(&*model == address, "reload moved the model identity");
+  const auto selection = std::make_shared<const ext::TextLoraSelection>(
+      1, ext::TextLoraTerm{registration.handle, 1, {1}});
+  std::unique_ptr<hip::DeviceLoraPlan> plan, retired;
+  try {
+    (void)hip::DeviceLoraPlan::Install(plan, retired, *model, 1, selection);
+    throw std::runtime_error(
+        "reloaded model accepted its predecessor's factors");
+  } catch (const std::invalid_argument&) {
+  }
+  std::cout << "reload at the same address refused the old registration\n";
+}
+
+// Registrations on one runner run one at a time, and each counts once.
+void CheckSerializedRegistrations() {
+  hip::ResidentLoraFactors factors;
+  std::atomic<int> registering{0}, overlaps{0};
+  std::mutex kept_mutex;
+  std::vector<ext::TextLoraRegistration> kept;
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i)
+    threads.emplace_back([&] {
+      auto registration = factors.Track([&] {
+        overlaps += registering++ != 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        --registering;
+        auto adapter = std::make_shared<hip::DeviceLoraAdapter>();
+        adapter->bytes = 3;
+        ext::TextLoraRegistration registration;
+        registration.handle = std::move(adapter);
+        return registration;
+      });
+      const std::lock_guard lock(kept_mutex);
+      kept.push_back(std::move(registration));
+    });
+  for (auto& thread : threads)
+    thread.join();
+  Require(overlaps == 0 && factors.Bytes() == 12,
+          "registrations on one runner overlapped");
+  std::cout << "four concurrent registrations ran one at a time\n";
+}
+
+struct Guard final : cache::MutationGuard {
+  void BeforeOverwrite(cache::ComponentId, cache::Rows, cache::Rows) override {}
+  void BeforeRelease(cache::ComponentId, cache::Rows,
+                     cache::Rows) noexcept override {}
+};
+
+// A new wrapper of a slot that an unfinished prefill populated through an
+// earlier wrapper must still reset the slot when the selection changes.
+void CheckRebindAfterPartialPrefill(const Model& model, Selection selection) {
+  auto runner = models::qwen::CreateQwenTextRunner(
+      model, 128, nullptr, {}, speculative::DFlashDraftPolicy::kFixed, {}, {});
+  constexpr std::size_t cap = SIZE_MAX / 4;
+  cache::ResourceLedger ledger({cap, cap, cap, cap});
+  const auto resources = runner->CreateComponentCacheResources(ledger, 0);
+  auto& adapter =
+      static_cast<models::qwen::ContinuationAdapter&>(*resources->adapter);
+  Guard guard;
+  auto* capability = runner->TextLora();
+  const auto prompt =
+      model->GetTokenizer().Encode("List the colors in a rainbow.");
+  auto used = adapter.CreateSlot(guard), fresh = adapter.CreateSlot(guard);
+  {
+    auto state = runner->BindComponentState(adapter, *used);
+    capability->Install(*state, selection);
+    Require(!runner->Prefill(*state, prompt, 0, prompt.size() - 1).decode_ready,
+            "partial prefill computed a frontier");
+  }
+  auto rebound = runner->BindComponentState(adapter, *used);
+  auto reference = runner->BindComponentState(adapter, *fresh);
+  capability->Install(*rebound, nullptr);
+  for (auto* state : {rebound.get(), reference.get()})
+    Require(runner->Prefill(*state, prompt, 0, prompt.size()).decode_ready,
+            "stock prefill did not reach the frontier");
+  Require(BitEqual(adapter.GetExecutor(*used).CopyLastLogits(),
+                   adapter.GetExecutor(*fresh).CopyLastLogits()),
+          "rebound slot kept partial adapted prefill state");
+  std::cout << "rebound partially prefilled slot reset on a selection change; "
+               "stock replay byte-equal to a fresh slot\n";
+}
+
+// A switch the slot refused to reset, here inside a checkpoint consumer, has
+// already installed its plan. Retrying it, even through a new binding, must
+// still reset the slot.
+void CheckRefusedSwitch(const Model& model, Selection selection) {
+  auto runner = models::qwen::CreateQwenTextRunner(
+      model, 128, nullptr, {}, speculative::DFlashDraftPolicy::kFixed, {}, {});
+  constexpr std::size_t cap = SIZE_MAX / 4;
+  cache::ResourceLedger ledger({cap, cap, cap, cap});
+  const auto resources = runner->CreateComponentCacheResources(ledger, 0);
+  auto& adapter =
+      static_cast<models::qwen::ContinuationAdapter&>(*resources->adapter);
+  Guard guard;
+  auto* capability = runner->TextLora();
+  const auto prompt =
+      model->GetTokenizer().Encode("List the colors in a rainbow.");
+  auto used = adapter.CreateSlot(guard), fresh = adapter.CreateSlot(guard);
+  auto state = runner->BindComponentState(adapter, *used);
+  auto reference = runner->BindComponentState(adapter, *fresh);
+  capability->Install(*state, selection);
+  Require(runner->Prefill(*state, prompt, 0, prompt.size()).decode_ready,
+          "adapted prefill did not reach the frontier");
+  bool refused = false;
+  adapter.CaptureAtBoundary(*used, [&] {
+    try {
+      capability->Install(*state, nullptr);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+  });
+  Require(refused, "busy slot accepted a selection change");
+  state.reset();
+  state = runner->BindComponentState(adapter, *used);
+  capability->Install(*state, nullptr);
+  for (auto* st : {state.get(), reference.get()})
+    Require(runner->Prefill(*st, prompt, 0, prompt.size()).decode_ready,
+            "stock prefill did not reach the frontier");
+  Require(BitEqual(adapter.GetExecutor(*used).CopyLastLogits(),
+                   adapter.GetExecutor(*fresh).CopyLastLogits()),
+          "retried switch kept the refused selection's rows");
+  std::cout << "refused selection switch reset on a rebound retry; stock "
+               "replay byte-equal to a fresh slot\n";
+}
+
 void CheckDFlashRetry(const Model& model, Selection selection,
                       const char* draft_path) {
   std::string error;
@@ -136,12 +282,7 @@ void CheckDFlashRetry(const Model& model, Selection selection,
   cache::ResourceLedger ledger({cap, cap, cap, cap});
   const auto resources = runner->CreateComponentCacheResources(ledger, 0);
   auto& adapter = *resources->adapter;
-  struct Guard final : cache::MutationGuard {
-    void BeforeOverwrite(cache::ComponentId, cache::Rows,
-                         cache::Rows) override {}
-    void BeforeRelease(cache::ComponentId, cache::Rows,
-                       cache::Rows) noexcept override {}
-  } guard;
+  Guard guard;
   auto* capability = runner->TextLora();
   auto prompt = model->GetTokenizer().Encode("List the colors in a rainbow.");
   for (int order : {0, 1}) {
@@ -617,11 +758,15 @@ int main(int argc, char** argv) try {
   if (argc > 3)
     CheckDFlashRetry(model, Select(adapters), argv[3]);
   CheckRegistration(model, dir / "a.gguf", allocation.bytes);
+  CheckSerializedRegistrations();
+  CheckReloadIdentity(dir);
   CheckSwiGLUPrimal();
   CheckSites(model, sites, adapters);
   CheckRecurrentBasis(model, sites.front(), adapters);
   CheckDecodeEquality(model, Select(adapters));
   CheckCancelledPrefill(model, adapters);
+  CheckRebindAfterPartialPrefill(model, Select(adapters));
+  CheckRefusedSwitch(model, Select(adapters));
   CheckPrefill(model, sites, adapters, dir);
   return 0;
 } catch (const std::exception& e) {

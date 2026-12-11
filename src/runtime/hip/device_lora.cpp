@@ -4,6 +4,7 @@
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/text_lora.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/sha256.hpp>
 
 #include "src/runtime/sampling/sampling.hpp"
 
@@ -14,8 +15,8 @@ DeviceLoraAdapter::~DeviceLoraAdapter() {
 }
 
 ext::TextLoraRegistration RegisterDeviceLora(
-    const void* model, const std::string& path, std::string_view architecture,
-    std::span<const lora::TextSite> sites,
+    const DeviceLoraModel& model, const std::string& path,
+    std::string_view architecture, std::span<const lora::TextSite> sites,
     std::span<const std::string_view> unsupported_metadata) {
   for (const auto& site : sites) {
     if (!std::in_range<std::uint32_t>(site.inputs) ||
@@ -29,7 +30,7 @@ ext::TextLoraRegistration RegisterDeviceLora(
                                       ext::HostSnapshotCeilingBytes(),
                                       unsupported_metadata);
   auto device = std::make_shared<DeviceLoraAdapter>();
-  device->model = model;
+  device->model = model.id();
   device->fingerprint = parsed.fingerprint;
   for (const auto& pair : parsed.pairs) {
     const auto& site = sites[pair.declaration];
@@ -85,15 +86,8 @@ void ReportNonfiniteLora(std::exception_ptr* failure) {
   *failure = std::make_exception_ptr(error);
 }
 
-ext::TextLoraRegistration ResidentLoraFactors::Track(
-    ext::TextLoraRegistration registration) {
-  std::erase_if(factors_, [](const auto& f) { return f.expired(); });
-  factors_.push_back(
-      std::static_pointer_cast<const DeviceLoraAdapter>(registration.handle));
-  return registration;
-}
-
 std::size_t ResidentLoraFactors::Bytes() const {
+  const std::lock_guard lock(mutex_);
   std::size_t total = 0;
   for (const auto& f : factors_)
     if (auto live = f.lock())
@@ -140,7 +134,7 @@ bool DeviceLoraPlan::Compatible(const DeviceLoraPlan* first,
 
 bool DeviceLoraPlan::Install(
     std::unique_ptr<DeviceLoraPlan>& current,
-    std::unique_ptr<DeviceLoraPlan>& retired, const void* model,
+    std::unique_ptr<DeviceLoraPlan>& retired, const DeviceLoraModel& model,
     std::size_t site_count,
     std::shared_ptr<const ext::TextLoraSelection> selection) {
   if ((!selection && !current) || (current && current->selection == selection))
@@ -150,9 +144,16 @@ bool DeviceLoraPlan::Install(
     next = std::make_unique<DeviceLoraPlan>();
     next->selection = std::move(selection);
     next->sites.resize(site_count);
+    crypto::Sha256Hasher hash;
+    // Compatible compares coefficients numerically: hash -0.0 as 0.0.
+    const auto update = [&hash](float value) {
+      const float canonical = value == 0.0F ? 0.0F : value;
+      hash.Update({reinterpret_cast<const std::uint8_t*>(&canonical),
+                   sizeof(canonical)});
+    };
     for (const auto& term : *next->selection) {
       auto* adapter = dynamic_cast<const DeviceLoraAdapter*>(term.handle.get());
-      if (!adapter || adapter->model != model ||
+      if (!adapter || adapter->model != model.id() ||
           term.multipliers.size() != adapter->pairs.size())
         throw std::invalid_argument(
             "LoRA selection is incompatible with the model executor");
@@ -160,7 +161,15 @@ bool DeviceLoraPlan::Install(
         const auto& pair = adapter->pairs[i];
         next->sites.at(pair.site).push_back({pair, term.multipliers[i]});
       }
+      hash.Update(
+          {reinterpret_cast<const std::uint8_t*>(adapter->fingerprint.data()),
+           adapter->fingerprint.size()});
+      update(term.scale);
+      for (const float multiplier : term.multipliers)
+        update(multiplier);
     }
+    const auto digest = hash.Finish();
+    next->identity.assign(digest.begin(), digest.end());
   }
   if (Compatible(current.get(), next.get()))
     return false;

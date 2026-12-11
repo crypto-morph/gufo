@@ -5655,13 +5655,14 @@ void RetokenizedAnswerMovesLaterImages() {
   }
 }
 // Stock requests meet a fixed budget as before adapter selections existed:
-// two sessions charge 69,487 bytes, and with a 4 MiB budget less a fixed
-// 4,121,404-byte reservation the five-token frontier is retained (3,413
+// two sessions charge 69,547 bytes, and with a 4 MiB budget less a fixed
+// 4,121,324-byte reservation the five-token frontier is retained (3,433
 // spare bytes, the least that keeps it), so the retry aligns to it and
-// continues from five cached tokens. The figures are c9edbdc2's with the
-// pinned toolchain's ABI (64-bit Linux, libstdc++), where one more charged
-// stock byte refuses the capture. Other ABIs size the charged objects
-// differently; there the retry runs without the reservation.
+// continues from five cached tokens. The figures are 4d83997a's CPU build
+// (its cache identity names no GPU architecture) with the pinned toolchain's
+// ABI (64-bit Linux, libstdc++), where one more charged stock byte refuses
+// the capture. Other ABIs size the charged objects differently; there the
+// retry runs without the reservation.
 void StockChargesMeetAFixedBudget() {
   // 50 stands for <|im_end|>; the template trims whitespace before it.
   static const std::map<TextRunnerToken, std::string> pieces{
@@ -5700,7 +5701,7 @@ void StockChargesMeetAFixedBudget() {
     __SIZEOF_POINTER__ == 8
   assert(runner->ledger->Snapshot().ram_bytes == 69'547);
   pressure =
-      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'284)
+      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'324)
           .Convert();
 #endif
   (void)lease->Commit({}, {}, frontier);
@@ -6344,6 +6345,11 @@ public:
         throw cache::ResourceExhausted();
       return stream();
     };
+    // A backing that cannot grow: the refusal names it (#1898).
+    resources->committed_backing_bytes = [] { return std::size_t{4096}; };
+    resources->backing_limit = [this]() -> const char* {
+      return refuse_allocations ? "host_reserve" : nullptr;
+    };
     return resources;
   }
 };
@@ -6461,6 +6467,9 @@ void RamRefusalNamesRamOrDiskStep() {
             (disk_on ? " site=disk_step requested_bytes=0"
                      : " site=ram requested_bytes=" + std::to_string(bytes)) +
             " ledger_ram_bytes=") != std::string::npos);
+    assert(refused[0].find(" backing_committed_bytes=4096 "
+                           "backing_limited=host_reserve") !=
+           std::string::npos);
   }
 }
 // With the RAM cache off a capture is queued for disk as it is taken, and

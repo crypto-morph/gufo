@@ -424,7 +424,8 @@ public:
 
   g::TextLoraCapability* TextLora() override { return this; }
   g::TextLoraRegistration Register(const std::string& path) override {
-    auto registration = factors_.Track(engine_->RegisterLora(path));
+    auto registration =
+        factors_.Track([&] { return engine_->RegisterLora(path); });
     active_feedback_.Get(has_drafter_);
     return registration;
   }
@@ -1635,9 +1636,8 @@ public:
     if (max_tokens == 0)
       return step;
     auto& st = Require(state);
-    auto& feedback = st.session().adapted()
-                         ? *active_feedback_.Get(has_drafter_)
-                         : stock_feedback_;
+    std::shared_ptr<Feedback> adapted;
+    auto& feedback = FeedbackOf(st.session(), adapted);
     Session& ss = st.session();
     sampling::SamplerState working(sampler);
     g::TextDecodeSelection anchor = TakeAnchor(st, working);
@@ -1964,8 +1964,9 @@ public:
         active && !lanes.empty() && lanes.front().ss->adapted()
             ? Engine::BatchSelection::Adapted
             : Engine::BatchSelection::Stock;
+    std::shared_ptr<Feedback> adapted;
     auto& feedback = selection == Engine::BatchSelection::Adapted
-                         ? *active_feedback_.Get(has_drafter_)
+                         ? FeedbackOf(*lanes.front().ss, adapted)
                          : stock_feedback_;
     const auto cal_of = [&feedback](const Lane& l) -> DraftCalibration* {
       return l.copied         ? (l.sampled ? &feedback.cal_copy_sampled_
@@ -2495,8 +2496,20 @@ private:
     // measured plain batched steps by request count (0: none yet)
     std::array<double, Engine::kMaxDecodeBatch + 1> plain_batch_ms_{};
   };
+  // An adapted cycle holds its selection's feedback in `adapted` until it
+  // ends, so an overlapping cycle of another selection cannot write into it.
+  Feedback& FeedbackOf(const Session& session,
+                       std::shared_ptr<Feedback>& adapted) const {
+    if (!session.adapted())
+      return stock_feedback_;
+    auto& selections = *active_feedback_.Get(has_drafter_);
+    const std::lock_guard lock(dsp_mutex_);
+    adapted = selections.For(session.selection_identity());
+    return *adapted;
+  }
   mutable Feedback stock_feedback_;
-  mutable ::gufo::hip::LoraLeases<Feedback> active_feedback_;
+  mutable ::gufo::hip::LoraLeases<::gufo::hip::SelectionFeedback<Feedback>>
+      active_feedback_;
 };
 
 /// The layout of the identity text (schema line, artifact id,

@@ -382,6 +382,7 @@ public:
                 .prefill_alignment =
                     std::max<std::size_t>(1, model_->config().compress_ratio),
                 .max_in_pass_checkpoints = rocm::kMaxPassCheckpoints,
+                .constrained_multi_token_decode = !speculative_,
             },
         .sampling_defaults = model_->traits().SamplingDefaults(),
         .scheduling =
@@ -397,7 +398,7 @@ public:
     return model_->SupportsTextLora() ? this : nullptr;
   }
   TextLoraRegistration Register(const std::string& path) override {
-    return factors_.Track(model_->RegisterLora(path));
+    return factors_.Track([&] { return model_->RegisterLora(path); });
   }
   void Install(
       TextRunnerState& state,
@@ -704,7 +705,11 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!speculative_ || max_tokens == 1) {
+    // Without a drafter, a greedy constrained step still verifies the
+    // grammar's forced tokens in one pass (Session::PrepareDecode).
+    if ((!speculative_ && !(sampler.HasConstraint() &&
+                            !sampler.config().uses_random_sampling())) ||
+        max_tokens == 1) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
     if (max_tokens == 0) {
@@ -724,7 +729,10 @@ public:
     // remaining request budget so its policy can recognize a short tail.
     if (!qfn.session().DecodeStep(max_tokens, working_sampler, &decoded, &error,
                                   qfn.stop_at_eos())) {
-      throw std::runtime_error(Named(*model_, "MTP decode failed: ") + error);
+      throw std::runtime_error(Named(*model_, speculative_
+                                                  ? "MTP decode failed: "
+                                                  : "decode failed: ") +
+                               error);
     }
     // The pool accepts the returned tokens once. Publish the RNG and residual
     // draw so the next batch retains the rejection-conditioned distribution.
